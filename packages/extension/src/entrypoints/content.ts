@@ -988,8 +988,16 @@ export default defineContentScript({
     });
 
     // --- Save word shortcut (s or b key while popup is visible) ---
+    // Only a bare s or b counts. With Cmd/Ctrl/Alt/Shift held the key belongs
+    // to someone else's shortcut (Cmd+S, a tab manager, the site's own keys),
+    // and auto-repeat is a held key, not a second save. This listener never
+    // stops propagation or prevents the default, so every shortcut still
+    // reaches the browser and the page.
     document.addEventListener('keydown', async (e) => {
-      if (e.key !== 's' && e.key !== 'b') return;
+      const key = e.key?.toLowerCase();
+      if (key !== 's' && key !== 'b') return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (e.repeat || e.isComposing) return;
       if (!lastPopup) return;
       // Don't trigger if typing in an input
       const target = e.target as HTMLElement;

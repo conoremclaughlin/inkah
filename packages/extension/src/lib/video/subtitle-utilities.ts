@@ -31,18 +31,59 @@ export function getSubsForCurrentTime(
   return { activeCues, firstIndex };
 }
 
-/** Get native subtitles that overlap with the target subtitle time range */
+/** Smallest overlap, as a share of the shorter span, for the fallback match */
+const MIN_FALLBACK_OVERLAP_SHARE = 0.3;
+
+/**
+ * Pick the secondary-track cues that belong with the primary cues on screen
+ * (the primary range is `start`..`end`, in seconds).
+ *
+ * A secondary cue belongs when its midpoint falls inside the primary range,
+ * so one long primary line can still gather the two short lines it was split
+ * into. When the tracks are offset and no midpoint lands inside, the single
+ * cue overlapping the range most is used, if it covers a real share of it.
+ *
+ * Neighbours that only graze the range are dropped. The previous ±2 s window
+ * pulled two or three neighbouring cues under every primary line.
+ */
 export function getNativeSubsForTimeRange(
   nativeCues: SubtitleCue[],
   start: number,
   end: number,
 ): SubtitleCue[] {
-  return nativeCues.filter(
-    (cue) =>
-      (cue.start >= start - 2 && cue.start <= end + 2) ||
-      (cue.end >= start - 2 && cue.end <= end + 2) ||
-      (cue.start <= start && cue.end >= end),
-  );
+  const midpointMatches = nativeCues.filter((cue) => {
+    const midpoint = (cue.start + cue.end) / 2;
+    return midpoint >= start && midpoint <= end;
+  });
+  if (midpointMatches.length > 0) return midpointMatches;
+
+  let bestCue: SubtitleCue | null = null;
+  let bestShare = 0;
+  for (const cue of nativeCues) {
+    const overlap = Math.min(cue.end, end) - Math.max(cue.start, start);
+    if (overlap <= 0) continue;
+    const shorterSpan = Math.min(cue.end - cue.start, end - start);
+    const share = shorterSpan > 0 ? overlap / shorterSpan : 0;
+    if (share > bestShare) {
+      bestCue = cue;
+      bestShare = share;
+    }
+  }
+  return bestCue && bestShare >= MIN_FALLBACK_OVERLAP_SHARE ? [bestCue] : [];
+}
+
+/** True when the line holds at least one character of the study language */
+export function hasTargetLanguageText(
+  text: string,
+  lang: SupportedLanguages,
+): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    if (lang === 'zh' ? isChineseCharacter(code) : isKoreanLetter(code)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Tokenize subtitle text into hoverable segments based on language */

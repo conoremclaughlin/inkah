@@ -79,7 +79,9 @@ function clickToggle(label: string) {
 describe('VideoController (Netflix DOM)', () => {
   let controller: VideoController;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Menu settings are stored now — start every test from the defaults
+    await chrome.storage.local.set({ videoOverlay: undefined });
     document.documentElement.className = '';
     document.body.innerHTML = `
       <div class="watch-video">
@@ -202,6 +204,107 @@ describe('VideoController (Netflix DOM)', () => {
         return !!panel && panel.isConnected;
       }),
     ).toBe(true);
+  });
+
+  describe('double subtitles as the study line (English primary, Chinese double)', () => {
+    // Conor's setup when the Chinese timing is off: English primary, Chinese
+    // double subtitles. The English line is on screen 10.0–12.5 s.
+    const ENGLISH: SubtitleCue[] = [
+      { start: 10.0, end: 12.5, text: 'Your recommendation was excellent.' },
+    ];
+    const CHINESE: SubtitleCue[] = [
+      { start: 8.0, end: 10.2, text: '样式倒是挺别致的' },
+      { start: 10.3, end: 11.8, text: '你荐得好' },
+      { start: 11.9, end: 14.0, text: '这张氏银匠的手艺' },
+    ];
+    let pauseClicks = 0;
+
+    function englishPrimaryService(): VideoService {
+      return makeService({
+        getSubs: vi.fn(async (lang: string) => {
+          if (lang === 'en') return ENGLISH;
+          if (lang === 'zh-Hans') return CHINESE;
+          return [];
+        }),
+      });
+    }
+
+    async function startAtEleven() {
+      const video = document.querySelector('video')!;
+      Object.defineProperty(video, 'currentTime', { value: 11, configurable: true });
+      Object.defineProperty(video, 'paused', { get: () => false, configurable: true });
+      const pauseButton = document.createElement('button');
+      pauseButton.dataset.uia = 'control-play-pause-pause';
+      pauseButton.addEventListener('click', () => { pauseClicks++; });
+      document.querySelector('.watch-video')!.appendChild(pauseButton);
+      pauseClicks = 0;
+
+      // Stored from an earlier visit: double subtitles on, in Chinese
+      await chrome.storage.local.set({
+        videoOverlay: { showNativeDoubled: true, nativeLanguage: 'zh-Hans' },
+      });
+      controller = makeController(englishPrimaryService());
+      await controller.start();
+      dispatchSubtitleChange('en');
+      expect(
+        await waitFor(() => !!document.querySelector('.inkahsubs-native-line')),
+      ).toBe(true);
+    }
+
+    const nativeLine = () =>
+      document.querySelector('.inkahsubs-native-line') as HTMLElement;
+    const primaryLine = () =>
+      document.querySelector(
+        '#inkahsubs .inkahsubs-subtitles__sub:not(.inkahsubs-native-line)',
+      ) as HTMLElement;
+
+    it('shows only the Chinese cue matching the English line', async () => {
+      await startAtEleven();
+      expect(nativeLine().textContent).toBe('你荐得好');
+    });
+
+    it('renders the Chinese double line as hoverable words and marks it as the study line', async () => {
+      await startAtEleven();
+      const words = nativeLine().querySelectorAll('.inkahsubs-word');
+      expect([...words].map((w) => w.textContent)).toEqual(['你', '荐', '得', '好']);
+      expect(nativeLine().classList.contains('inkahsubs-study-line')).toBe(true);
+      expect(primaryLine().classList.contains('inkahsubs-study-line')).toBe(false);
+    });
+
+    it('auto-pauses on the Chinese double line, not on the English primary', async () => {
+      await startAtEleven();
+      primaryLine()
+        .querySelector('.inkahsubs-word')!
+        .dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      expect(pauseClicks).toBe(0);
+
+      nativeLine()
+        .querySelector('.inkahsubs-word')!
+        .dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      expect(pauseClicks).toBe(1);
+    });
+
+    it('sizes the double line on its own control and remembers it', async () => {
+      await startAtEleven();
+      const primarySize = primaryLine().parentElement!.style.fontSize;
+      const doubleSize = parseInt(nativeLine().style.fontSize, 10);
+
+      const row = [...document.querySelectorAll('.inkahsubs-settings__item')].find(
+        (item) => item.textContent?.includes('Double subtitles size'),
+      )!;
+      (row.querySelector('.-plus') as HTMLElement).click();
+
+      expect(
+        await waitFor(() => parseInt(nativeLine()?.style.fontSize ?? '0', 10) > doubleSize),
+      ).toBe(true);
+      expect(primaryLine().parentElement!.style.fontSize).toBe(primarySize);
+      expect(row.textContent).toContain('75%');
+
+      const stored = await chrome.storage.local.get(['videoOverlay']);
+      expect(
+        (stored.videoOverlay as { nativeSubtitleFontSize: number }).nativeSubtitleFontSize,
+      ).toBe(75);
+    });
   });
 
   it('clears enable/active classes on stop()', async () => {

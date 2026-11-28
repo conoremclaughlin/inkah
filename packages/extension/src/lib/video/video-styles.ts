@@ -66,11 +66,21 @@ export const VIDEO_OVERLAY_CSS = `
   letter-spacing: 0.02em;
 }
 
-/* === Native double subtitle line === */
+/* === Native double subtitle line ===
+   Its words are hoverable spans like the primary line's. It stays a
+   little dimmer only when it's in the user's own language; when it
+   carries the study language (English primary, Chinese double) it
+   reads at full strength. */
 .inkahsubs-native-line {
   color: rgba(255, 255, 255, 0.85);
   text-align: center;
   margin-top: 2px;
+}
+.inkahsubs-native-line:not(.inkahsubs-study-line) .inkahsubs-word {
+  color: rgba(255, 255, 255, 0.85);
+}
+.inkahsubs-native-line:not(.inkahsubs-study-line) .inkahsubs-word:hover {
+  color: #1296ba;
 }
 
 /* === Right panel === */

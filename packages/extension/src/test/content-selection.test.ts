@@ -12,6 +12,9 @@
  * 2. A selection must survive while drag-selecting (mouse button held)
  * 3. removePopup (e.g. via click) must not clear a user-made selection
  * 4. Our own hover highlight must still be created and cleaned up
+ *
+ * The same harness also pins the popup's headword colors and the s/b save
+ * shortcut (bare keys only; never blocks anyone else's shortcut).
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 
@@ -381,6 +384,62 @@ describe('user text selection survives Inkah hover (copy/paste regression)', () 
       (s) => s.style.fontWeight === 'bold',
     )!;
     expect(['#e0e0e0', 'rgb(224, 224, 224)']).toContain(headword.style.color);
+  });
+
+  describe('save shortcut (s / b while the popup is open)', () => {
+    const toggleSaveCount = () =>
+      (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+        ([message]) => (message as { type: string }).type === 'words/toggleSave',
+      ).length;
+
+    async function hoverToOpenPopup() {
+      document.body.innerHTML = '<p id="text">我只要汪星人</p>';
+      searchResult = [WO_DEFINITION];
+      stubCaretHit(caretAt(textNode(), 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')).not.toBeNull();
+    }
+
+    /** Press a key on the page; report whether it was blocked on the way */
+    function press(init: KeyboardEventInit) {
+      let reachedWindow = false;
+      const onWindow = () => { reachedWindow = true; };
+      window.addEventListener('keydown', onWindow);
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      document.getElementById('text')!.dispatchEvent(event);
+      window.removeEventListener('keydown', onWindow);
+      return { reachedWindow, defaultPrevented: event.defaultPrevented };
+    }
+
+    it('ignores s and b with a modifier held (Cmd+S, Ctrl+S, Cmd+B, Alt+B, Shift+S) and never blocks them', async () => {
+      await hoverToOpenPopup();
+      const before = toggleSaveCount();
+
+      for (const init of [
+        { key: 's', metaKey: true },
+        { key: 's', ctrlKey: true },
+        { key: 'b', metaKey: true },
+        { key: 'b', altKey: true },
+        { key: 'S', shiftKey: true },
+      ]) {
+        const result = press(init);
+        expect(result).toEqual({ reachedWindow: true, defaultPrevented: false });
+      }
+      await settle();
+
+      expect(toggleSaveCount()).toBe(before);
+    });
+
+    it('a bare s still saves the hovered word, and the key still reaches the page', async () => {
+      await hoverToOpenPopup();
+      const before = toggleSaveCount();
+
+      expect(press({ key: 's' })).toEqual({ reachedWindow: true, defaultPrevented: false });
+      await settle();
+
+      expect(toggleSaveCount()).toBe(before + 1);
+    });
   });
 
   it('still creates and cleans up its OWN hover highlight on target text', async () => {
