@@ -162,8 +162,14 @@ export default defineContentScript({
     // --- Hover detection state ---
     let hoverTimeout: ReturnType<typeof setTimeout> | null = null;
     let lastPopup: HTMLElement | null = null;
-    // The definitions the open popup shows: what the save shortcut saves
-    let lastPopupDefinitions: WordDefinitions[] | null = null;
+    // What the open popup shows, with the language and script it was shown
+    // in: exactly what the save shortcut saves, even if the settings change
+    // (say, in another tab) while the popup is open
+    let lastPopupSave: {
+      definition: WordDefinitions;
+      language: SupportedLanguages;
+      script: 'simplified' | 'traditional' | 'hangul';
+    } | null = null;
     // Track the currently hovered text position so popup stays fixed
     let lockedRangeNode: Node | null = null;
     let lockedRangeOffset = -1;
@@ -211,7 +217,7 @@ export default defineContentScript({
         lastPopup.remove();
         lastPopup = null;
       }
-      lastPopupDefinitions = null;
+      lastPopupSave = null;
       lockedRangeNode = null;
       lockedRangeOffset = -1;
 
@@ -612,7 +618,18 @@ export default defineContentScript({
     function showPopupFor(definitions: WordDefinitions[], rect: DOMRect) {
       removePopup();
       lastPopup = createPopupElement(definitions, rect);
-      lastPopupDefinitions = definitions;
+      const definition = definitions[0];
+      const language: SupportedLanguages = 'hangul' in definition.word ? 'ko' : 'zh';
+      lastPopupSave = {
+        definition,
+        language,
+        script:
+          language === 'ko'
+            ? 'hangul'
+            : settings?.characterType?.startsWith('traditional')
+              ? 'traditional'
+              : 'simplified',
+      };
       // Append inside the fullscreen element when active — nodes outside
       // it don't render while fullscreen
       ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
@@ -1034,28 +1051,22 @@ export default defineContentScript({
         return;
       }
 
-      // Save the word the popup shows. Looking it up again from the
-      // hovered text node saved the wrong word on subtitles, where every
-      // character is its own node: the popup showed 你好 and 你 was saved.
-      const def = lastPopupDefinitions?.[0];
-      if (!def) return;
-
-      const lang = settings?.targetLanguage ?? 'zh';
-      const script =
-        lang === 'zh'
-          ? (settings?.characterType?.startsWith('traditional')
-              ? 'traditional'
-              : 'simplified')
-          : 'hangul';
+      // Save the word the popup shows, in the language and script it shows
+      // it in. Looking it up again from the hovered text node saved the
+      // wrong word on subtitles, where every character is its own node (the
+      // popup showed 你好 and 你 was saved), and reading the language from
+      // the current settings sent no word at all after a switch to Korean.
+      if (!lastPopupSave) return;
+      const { definition: def, language, script } = lastPopupSave;
       const word =
-        'hangul' in def.word
+        language === 'ko'
           ? (def.word as { hangul: string }).hangul
           : (def.word as Record<string, string>)[script];
 
       try {
         await sendToBackground('words/toggleSave', {
           word,
-          language: lang,
+          language,
           script,
           definitions: def.definitions,
           transliteration: def.transliteration?.pinyin ?? '',

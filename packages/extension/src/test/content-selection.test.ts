@@ -42,6 +42,13 @@ let searchResult:
 // used to simulate a lookup already in flight when the user starts selecting
 let searchGate: Promise<void> | null = null;
 
+// The content script's chrome.storage.onChanged listeners, so a test can
+// change a setting the way another tab would
+const storageListeners: Array<(changes: Record<string, { newValue: unknown }>) => void> = [];
+function changeSetting(key: string, value: unknown) {
+  for (const listener of storageListeners) listener({ [key]: { newValue: value } });
+}
+
 /** Let the hover setTimeout(0) + async lookup settle. */
 async function settle(ms = 40) {
   await new Promise((r) => setTimeout(r, ms));
@@ -75,6 +82,9 @@ beforeAll(async () => {
   (chrome.runtime as unknown as Record<string, unknown>).connect = () => ({
     onDisconnect: { addListener: () => {} },
   });
+  (chrome.storage.onChanged as unknown as Record<string, unknown>).addListener = (
+    listener: (typeof storageListeners)[number],
+  ) => storageListeners.push(listener);
   (chrome.runtime as unknown as Record<string, unknown>).sendMessage = vi.fn(
     async (message: { type: string; payload?: { text?: string } }) => {
       switch (message.type) {
@@ -475,6 +485,39 @@ describe('user text selection survives Inkah hover (copy/paste regression)', () 
         .map(([message]) => message as { type: string; payload: { word: string } })
         .filter((message) => message.type === 'words/toggleSave');
       expect(saves.at(-1)?.payload.word).toBe('你好');
+    });
+
+    it('saves a Chinese popup as Chinese even if the study language changes while it is open', async () => {
+      document.body.innerHTML = '<p id="text">你好</p>';
+      searchResult = [
+        {
+          word: { traditional: '你好', simplified: '你好' },
+          transliteration: { pinyin: 'ni3 hao3' },
+          definitions: ['hello'],
+        } as unknown as WordDefinitions,
+      ];
+      stubCaretHit(caretAt(textNode(), 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')).not.toBeNull();
+
+      // Another tab switches the study language to Korean
+      changeSetting('targetLanguage', 'ko');
+      try {
+        press({ key: 's' });
+        await settle();
+      } finally {
+        changeSetting('targetLanguage', 'zh');
+      }
+
+      const saves = (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls
+        .map(([message]) => message as { type: string; payload: Record<string, unknown> })
+        .filter((message) => message.type === 'words/toggleSave');
+      expect(saves.at(-1)?.payload).toMatchObject({
+        word: '你好',
+        language: 'zh',
+        script: 'simplified',
+      });
     });
   });
 

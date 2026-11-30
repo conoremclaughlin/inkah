@@ -13,6 +13,32 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { VideoController } from '../lib/video/video-controller';
 import type { SubtitleCue, VideoService } from '../lib/video/types';
 import type { Settings } from '../data/settings';
+import {
+  loadOverlayPreferences,
+  overlayPreferenceKey,
+  saveOverlayPreference,
+  type OverlayPreferences,
+} from '../lib/video/overlay-preferences';
+
+const OVERLAY_FIELDS: (keyof OverlayPreferences)[] = [
+  'subFontSize',
+  'nativeSubtitleFontSize',
+  'showNativeDoubled',
+  'nativeLanguage',
+  'showBackground',
+  'showTransliteration',
+  'autoPause',
+  'showProgressBar',
+  'showRightPanel',
+];
+
+/** Forget every stored player-menu setting */
+async function clearOverlayPreferences() {
+  await chrome.storage.local.set({
+    videoOverlay: undefined, // the pre-release single-object format
+    ...Object.fromEntries(OVERLAY_FIELDS.map((field) => [overlayPreferenceKey(field), undefined])),
+  });
+}
 
 const ZH_CUES: SubtitleCue[] = [
   { start: 0, end: 5, text: '我只要汪星人' },
@@ -111,7 +137,7 @@ describe('VideoController (Netflix DOM)', () => {
 
   beforeEach(async () => {
     // Menu settings are stored now — start every test from the defaults
-    await chrome.storage.local.set({ videoOverlay: undefined });
+    await clearOverlayPreferences();
     document.documentElement.className = '';
     document.body.innerHTML = NETFLIX_PAGE;
   });
@@ -262,9 +288,7 @@ describe('VideoController (Netflix DOM)', () => {
       pauseClicks = 0;
 
       // Stored from an earlier visit: double subtitles on, in Chinese
-      await chrome.storage.local.set({
-        videoOverlay: { showNativeDoubled: true, nativeLanguage: 'zh-Hans' },
-      });
+      await saveOverlayPreference({ showNativeDoubled: true, nativeLanguage: 'zh-Hans' });
       controller = makeController(englishPrimaryService());
       await controller.start();
       dispatchSubtitleChange('en');
@@ -322,10 +346,7 @@ describe('VideoController (Netflix DOM)', () => {
       expect(primaryLine().parentElement!.style.fontSize).toBe(primarySize);
       expect(row.textContent).toContain('75%');
 
-      const stored = await chrome.storage.local.get(['videoOverlay']);
-      expect(
-        (stored.videoOverlay as { nativeSubtitleFontSize: number }).nativeSubtitleFontSize,
-      ).toBe(75);
+      expect((await loadOverlayPreferences()).nativeSubtitleFontSize).toBe(75);
     });
   });
 
@@ -384,8 +405,7 @@ describe('VideoController (Netflix DOM)', () => {
   });
 
   it('a tab opened earlier keeps the settings another tab changed since', async () => {
-    const storedPrefs = async () =>
-      (await chrome.storage.local.get(['videoOverlay'])).videoOverlay as Record<string, unknown>;
+    const storedPrefs = () => loadOverlayPreferences();
 
     // Tab A opens with the defaults
     controller = makeController(makeService());
@@ -417,8 +437,10 @@ describe('VideoController (Netflix DOM)', () => {
   });
 
   it('keeps the subtitle lines in place once their pinyin is ready', async () => {
-    await chrome.storage.local.set({
-      videoOverlay: { showNativeDoubled: true, showTransliteration: true, nativeLanguage: 'en' },
+    await saveOverlayPreference({
+      showNativeDoubled: true,
+      showTransliteration: true,
+      nativeLanguage: 'en',
     });
     controller = new VideoController(makeService(), SETTINGS, {
       lookup: vi.fn(async () => null),
