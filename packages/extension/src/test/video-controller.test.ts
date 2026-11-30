@@ -76,6 +76,36 @@ function clickToggle(label: string) {
   throw new Error(`Toggle not found: ${label}`);
 }
 
+/** Read a settings toggle's on/off state by its label text. */
+function toggleState(label: string): boolean {
+  const rows = document.querySelectorAll('.inkahsubs-label');
+  for (const row of rows) {
+    if (row.textContent?.includes(label)) {
+      return (row.querySelector('input') as HTMLInputElement).checked;
+    }
+  }
+  throw new Error(`Toggle not found: ${label}`);
+}
+
+/** Find a size stepper row by its label text. */
+function stepperRow(label: string): HTMLElement {
+  const row = [...document.querySelectorAll('.inkahsubs-settings__item')].find(
+    (item) => item.querySelector('.-plus') && item.textContent?.includes(label),
+  );
+  if (!row) throw new Error(`Stepper not found: ${label}`);
+  return row as HTMLElement;
+}
+
+const NETFLIX_PAGE = `
+  <div class="watch-video">
+    <video></video>
+    <div class="controls">
+      <div class="wrapper">
+        <button data-uia="control-fullscreen-enter"></button>
+      </div>
+    </div>
+  </div>`;
+
 describe('VideoController (Netflix DOM)', () => {
   let controller: VideoController;
 
@@ -83,15 +113,7 @@ describe('VideoController (Netflix DOM)', () => {
     // Menu settings are stored now — start every test from the defaults
     await chrome.storage.local.set({ videoOverlay: undefined });
     document.documentElement.className = '';
-    document.body.innerHTML = `
-      <div class="watch-video">
-        <video></video>
-        <div class="controls">
-          <div class="wrapper">
-            <button data-uia="control-fullscreen-enter"></button>
-          </div>
-        </div>
-      </div>`;
+    document.body.innerHTML = NETFLIX_PAGE;
   });
 
   afterEach(() => {
@@ -305,6 +327,76 @@ describe('VideoController (Netflix DOM)', () => {
         (stored.videoOverlay as { nativeSubtitleFontSize: number }).nativeSubtitleFontSize,
       ).toBe(75);
     });
+  });
+
+  it('remembers every player-menu setting except Enable on the next video', async () => {
+    const TOGGLES = [
+      'Show double subtitles',
+      'Show transliteration',
+      'Auto pause when hovering subtitles',
+      'Show progress bar',
+      'Show right panel',
+      'Subtitles background',
+    ];
+    const menuReady = () =>
+      waitFor(() => !!document.querySelector('#inkah-native-lang-select option'));
+
+    controller = makeController(makeService());
+    await controller.start();
+    dispatchSubtitleChange('zh-Hans');
+    expect(await menuReady()).toBe(true);
+
+    // Flip every toggle away from its default and move both sizes
+    const chosen = new Map<string, boolean>();
+    for (const label of TOGGLES) {
+      const before = toggleState(label);
+      clickToggle(label);
+      expect(toggleState(label), label).toBe(!before);
+      chosen.set(label, !before);
+    }
+    (stepperRow('Subtitles size').querySelector('.-plus') as HTMLElement).click();
+    (stepperRow('Double subtitles size').querySelector('.-minus') as HTMLElement).click();
+    const select = document.getElementById('inkah-native-lang-select') as HTMLSelectElement;
+    select.value = 'zh-Hans';
+    select.dispatchEvent(new Event('change'));
+    clickToggle('Enable'); // off, for this page only
+
+    // Next video, fresh page
+    controller.stop();
+    document.documentElement.className = '';
+    document.body.innerHTML = NETFLIX_PAGE;
+    controller = makeController(makeService());
+    await controller.start();
+    dispatchSubtitleChange('zh-Hans');
+    expect(await menuReady()).toBe(true);
+
+    for (const label of TOGGLES) {
+      expect(toggleState(label), label).toBe(chosen.get(label));
+    }
+    expect(stepperRow('Subtitles size').textContent).toContain('115%');
+    expect(stepperRow('Double subtitles size').textContent).toContain('65%');
+    expect(
+      (document.getElementById('inkah-native-lang-select') as HTMLSelectElement).value,
+    ).toBe('zh-Hans');
+    // Enable comes back on, so subtitles are never silently hidden
+    expect(toggleState('Enable')).toBe(true);
+  });
+
+  it('takes its settings menu down on stop() and never puts it back', async () => {
+    controller = makeController(makeService());
+    await controller.start();
+    dispatchSubtitleChange('zh-Hans');
+    expect(await waitFor(() => !!document.querySelector('.inkahsubs-settings'))).toBe(true);
+
+    controller.stop();
+    expect(document.querySelector('.inkahsubs-settings')).toBeNull();
+
+    // The player keeps changing after stop (Netflix rebuilds its controls);
+    // a stopped controller must not re-mount its menu
+    document.querySelector('.controls')!.appendChild(document.createElement('div'));
+    document.querySelector('video')!.setAttribute('data-state', 'playing');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(document.querySelector('.inkahsubs-settings')).toBeNull();
   });
 
   it('clears enable/active classes on stop()', async () => {

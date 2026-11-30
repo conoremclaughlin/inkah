@@ -32,17 +32,39 @@ export default defineContentScript({
   runAt: 'document_idle',
 
   async main() {
+    // Aborted when this copy of the script is orphaned: the extension was
+    // reloaded or updated while the tab stayed open. Chrome doesn't inject
+    // the new version into tabs that are already open, and the old copy can
+    // no longer reach the background, so every lookup fails silently. Every
+    // page listener below is tied to this signal so the old copy stands down
+    // (see standDown at the end).
+    const alive = new AbortController();
+    const listenerOptions = { signal: alive.signal };
+
+    /** True once the extension this script belongs to is gone */
+    function isOrphaned(): boolean {
+      try {
+        return !chrome.runtime?.id;
+      } catch {
+        return true;
+      }
+    }
+
     // Keepalive port — keeps the service worker alive while this tab exists.
     // Reconnects aggressively on disconnect (SPA navigations on Netflix/YouTube
-    // can cause the port to close).
+    // can cause the port to close), unless the extension itself is gone.
     function connectKeepalive() {
       try {
         const port = chrome.runtime.connect({ name: 'keepalive' });
         port.onDisconnect.addListener(() => {
+          if (isOrphaned()) {
+            alive.abort();
+            return;
+          }
           setTimeout(connectKeepalive, 500);
         });
       } catch {
-        // Extension context invalidated — stop trying
+        if (isOrphaned()) alive.abort();
       }
     }
     connectKeepalive();
@@ -869,7 +891,9 @@ export default defineContentScript({
             removePopup();
           }
         } catch {
-          // Silently fail on lookup errors
+          // Lookup errors stay silent, except the one that never recovers:
+          // the extension was reloaded or updated under this tab
+          if (isOrphaned()) alive.abort();
         }
       }, delay);
     }
@@ -884,9 +908,9 @@ export default defineContentScript({
       }
     }
 
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('click', handleClick);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousemove', handleMouseMove, listenerOptions);
+    document.addEventListener('click', handleClick, listenerOptions);
+    document.addEventListener('keydown', handleKeyDown, listenerOptions);
     // The user pressing the mouse button takes ownership of the selection:
     // whatever selection exists after this point is theirs, not our
     // hover highlight (the browser collapses/replaces it on mousedown).
@@ -897,7 +921,7 @@ export default defineContentScript({
         ownedRange = null;
         hoverGeneration++;
       }
-    });
+    }, listenerOptions);
 
     // --- Netflix dark mode auto-detection ---
     const isNetflix = window.location.hostname.includes('netflix.com');
@@ -985,7 +1009,7 @@ export default defineContentScript({
           positionPopup(lastPopup);
         }
       } catch {}
-    });
+    }, listenerOptions);
 
     // --- Save word shortcut (s or b key while popup is visible) ---
     // Only a bare s or b counts. With Cmd/Ctrl/Alt/Shift held the key belongs
@@ -1058,6 +1082,65 @@ export default defineContentScript({
           }
         } catch {}
       }
-    });
+    }, listenerOptions);
+
+    // --- Orphaned by an extension reload or update ---
+    // The page listeners are already gone (they share the signal). Take down
+    // the video overlay so the site's own subtitles come back, then tell the
+    // user once, on their next hover over study-language text, that a
+    // refresh brings Inkah back. Before this, hover just went dead on every
+    // tab that was open across a reload, with no hint why.
+    function standDown() {
+      if (hoverTimeout) clearTimeout(hoverTimeout);
+      activeVideoController?.stop();
+      activeVideoController = null;
+      removePopup();
+
+      const onStaleHover = (e: MouseEvent) => {
+        if (!(settings?.isEnabled ?? true) || !isHoverKeyPressed(e)) return;
+        const hit = getCharAtPoint(e.clientX, e.clientY);
+        if (!hit) return;
+        document.removeEventListener('mousemove', onStaleHover);
+        showRefreshNotice(hit.rect);
+      };
+      document.addEventListener('mousemove', onStaleHover);
+    }
+
+    function showRefreshNotice(rect: DOMRect) {
+      const isDark = settings?.isDarkModeOn ?? false;
+      const notice = document.createElement('div');
+      notice.id = 'inkah-refresh-notice';
+      notice.textContent =
+        'Inkah was updated. Refresh this page to look up words here again.';
+      notice.style.cssText = `
+        position: fixed;
+        z-index: 2147483647;
+        left: -9999px;
+        top: -9999px;
+        max-width: 320px;
+        background: ${isDark ? '#262626' : '#ffffff'};
+        color: ${isDark ? '#e0e0e0' : '#333333'};
+        border: 1px solid ${isDark ? '#444' : '#ccc'};
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        box-shadow: 0 4px 12px rgba(0,0,0,${isDark ? '0.4' : '0.15'});
+      `;
+      notice.dataset.anchorTop = String(rect.top);
+      notice.dataset.anchorBottom = String(rect.bottom);
+      notice.dataset.anchorLeft = String(rect.left);
+      notice.dataset.anchorRight = String(rect.right);
+      ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(notice);
+      positionPopup(notice);
+
+      const dismiss = () => notice.remove();
+      setTimeout(dismiss, 8000);
+      document.addEventListener('mousedown', dismiss, { once: true });
+    }
+
+    alive.signal.addEventListener('abort', standDown, { once: true });
+    if (alive.signal.aborted) standDown();
   },
 });

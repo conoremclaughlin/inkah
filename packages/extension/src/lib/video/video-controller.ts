@@ -111,8 +111,10 @@ export class VideoController {
   }
 
   async start() {
+    this.stopped = false;
     // Stored menu settings first: the settings menu is built from them
     await this.loadPreferences();
+    if (this.stopped) return;
     this.injectStyles();
     document.documentElement.classList.add('inkahsubs-enable');
 
@@ -142,7 +144,21 @@ export class VideoController {
   }
 
   stop() {
+    this.stopped = true;
     cancelAnimationFrame(this.animFrame);
+    // A stopped controller must stay stopped. Left running, the player
+    // observer re-mounted a settings menu built from this instance's state
+    // into whatever page came next.
+    this.playerObserver?.disconnect();
+    this.playerObserver = null;
+    this.bodyObserver?.disconnect();
+    this.bodyObserver = null;
+    if (this.settingsTransitionTimer) {
+      clearTimeout(this.settingsTransitionTimer);
+      this.settingsTransitionTimer = null;
+    }
+    this.settingsEl?.remove();
+    this.settingsEl = null;
     document.documentElement.classList.remove('inkahsubs-enable');
     this.setActive(false);
     this.unmountAll();
@@ -201,6 +217,9 @@ export class VideoController {
           this.nativeCues = [];
         }
       }
+
+      // stop() may have run while the subtitles were loading
+      if (this.stopped) return;
 
       if (this.cues.length > 0 && this.enabled) {
         this.setActive(true);
@@ -637,6 +656,10 @@ export class VideoController {
 
   private settingsTransitionTimer: ReturnType<typeof setTimeout> | null = null;
   private playerObserver: MutationObserver | null = null;
+  /** Set by stop(); async work that finishes afterwards must not mount anything */
+  private stopped = false;
+  /** Waits for the player to appear when it isn't in the DOM yet */
+  private bodyObserver: MutationObserver | null = null;
 
   /** Idempotent mount — safe to call repeatedly from MutationObserver */
   private mountSettings() {
@@ -1036,17 +1059,23 @@ export class VideoController {
 
     if (!playerEl) {
       // Player not in DOM yet — observe body for it
+      if (this.bodyObserver) return;
       const bodyObserver = new MutationObserver(() => {
         const el = isNetflix()
           ? document.querySelector('.watch-video')
           : document.getElementById('movie_player');
         if (el) {
           bodyObserver.disconnect();
+          this.bodyObserver = null;
           this.setupPlayerObserver();
         }
       });
+      this.bodyObserver = bodyObserver;
       bodyObserver.observe(document.body, { childList: true, subtree: true });
-      setTimeout(() => bodyObserver.disconnect(), 60000);
+      setTimeout(() => {
+        bodyObserver.disconnect();
+        if (this.bodyObserver === bodyObserver) this.bodyObserver = null;
+      }, 60000);
       return;
     }
 

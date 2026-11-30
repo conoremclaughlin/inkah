@@ -25,6 +25,9 @@ const chromeStorageMock = {
 };
 
 const chromeRuntimeMock = {
+  // Chrome clears runtime.id in a content script whose extension was
+  // reloaded or updated; tests that simulate that delete it
+  id: 'test-id',
   getURL: (path: string) => `chrome-extension://test-id${path}`,
   sendMessage: async () => ({}),
   onMessage: {
