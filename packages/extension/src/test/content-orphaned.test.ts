@@ -35,6 +35,8 @@ const runtime = chrome.runtime as unknown as Record<string, unknown>;
 const disconnectListeners: Array<() => void> = [];
 let connectCalls = 0;
 let searchCalls = 0;
+// When set, search/text answers wait for it: a lookup still in flight
+let lookupGate: Promise<void> | null = null;
 
 async function settle(ms = 40) {
   await new Promise((r) => setTimeout(r, ms));
@@ -89,6 +91,7 @@ beforeAll(() => {
         return { data: SETTINGS };
       case 'search/text':
         searchCalls++;
+        if (lookupGate) await lookupGate;
         return { data: [WO_DEFINITION] };
       default:
         return { data: null };
@@ -98,7 +101,18 @@ beforeAll(() => {
 
 afterAll(() => {
   runtime.id = 'test-id';
+  lookupGate = null;
 });
+
+/** Hold lookups until the returned function is called */
+function holdLookups(): () => void {
+  let release!: () => void;
+  lookupGate = new Promise<void>((resolve) => { release = resolve; });
+  return () => {
+    lookupGate = null;
+    release();
+  };
+}
 
 describe('content script after an extension reload (noticed by the keepalive port)', () => {
   beforeAll(async () => {
@@ -169,5 +183,54 @@ describe('content script after an extension reload (noticed by a failed lookup)'
     hover(); // the next hover gets the notice
     await settle();
     expect(document.getElementById('inkah-refresh-notice')).not.toBeNull();
+  });
+});
+
+describe('content script after an extension reload (a hover lookup still in flight)', () => {
+  beforeAll(async () => {
+    runtime.id = 'test-id';
+    await startContentScript();
+  });
+
+  it('does not open a popup when the lookup answers after it stood down', async () => {
+    const release = holdLookups();
+    const searchesBefore = searchCalls;
+    showChineseText();
+    hover();
+    await settle();
+    expect(searchCalls).toBe(searchesBefore + 1); // waiting for its answer
+
+    loseExtension();
+    disconnectListeners.at(-1)!();
+    release();
+    await settle();
+    expect(document.getElementById('inkah-popup')).toBeNull();
+  });
+});
+
+describe('content script after an extension reload (a selection lookup still in flight)', () => {
+  beforeAll(async () => {
+    runtime.id = 'test-id';
+    await startContentScript();
+  });
+
+  it('does not open a popup when the lookup answers after it stood down', async () => {
+    const release = holdLookups();
+    const searchesBefore = searchCalls;
+    showChineseText();
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById('text')!);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    document.getElementById('text')!.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    await settle();
+    expect(searchCalls).toBe(searchesBefore + 1); // waiting for its answer
+
+    loseExtension();
+    disconnectListeners.at(-1)!();
+    release();
+    await settle();
+    expect(document.getElementById('inkah-popup')).toBeNull();
+    window.getSelection()!.removeAllRanges();
   });
 });

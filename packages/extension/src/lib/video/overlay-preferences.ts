@@ -66,12 +66,27 @@ export async function loadOverlayPreferences(): Promise<
   }
 }
 
-export async function saveOverlayPreferences(
-  preferences: OverlayPreferences,
+// One write at a time from this page, each reading the latest stored value,
+// so quick successive changes can't drop one another
+let writeQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Merge one changed setting into what's stored. Writing a whole snapshot
+ * would let a tab opened earlier overwrite settings changed in another tab.
+ */
+export function saveOverlayPreference(
+  patch: Partial<OverlayPreferences>,
 ): Promise<void> {
-  try {
-    await chrome.storage.local.set({ [STORAGE_KEY]: preferences });
-  } catch {
-    // Not fatal: the setting still applies for this page
-  }
+  writeQueue = writeQueue.then(async () => {
+    try {
+      const result = await chrome.storage.local.get([STORAGE_KEY]);
+      const stored = parseOverlayPreferences(result[STORAGE_KEY]);
+      await chrome.storage.local.set({
+        [STORAGE_KEY]: { ...stored, ...patch },
+      });
+    } catch {
+      // Not fatal: the setting still applies for this page
+    }
+  });
+  return writeQueue;
 }

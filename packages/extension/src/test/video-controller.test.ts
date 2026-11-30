@@ -360,6 +360,7 @@ describe('VideoController (Netflix DOM)', () => {
     select.value = 'zh-Hans';
     select.dispatchEvent(new Event('change'));
     clickToggle('Enable'); // off, for this page only
+    await new Promise((r) => setTimeout(r, 20)); // let the queued saves land
 
     // Next video, fresh page
     controller.stop();
@@ -380,6 +381,67 @@ describe('VideoController (Netflix DOM)', () => {
     ).toBe('zh-Hans');
     // Enable comes back on, so subtitles are never silently hidden
     expect(toggleState('Enable')).toBe(true);
+  });
+
+  it('a tab opened earlier keeps the settings another tab changed since', async () => {
+    const storedPrefs = async () =>
+      (await chrome.storage.local.get(['videoOverlay'])).videoOverlay as Record<string, unknown>;
+
+    // Tab A opens with the defaults
+    controller = makeController(makeService());
+    await controller.start();
+    expect(await waitFor(() => !!document.querySelector('.inkahsubs-settings'))).toBe(true);
+    const pageA = document.querySelector('.watch-video')!;
+
+    // Tab B opens next and turns double subtitles on
+    document.body.innerHTML = NETFLIX_PAGE;
+    const tabB = makeController(makeService());
+    try {
+      await tabB.start();
+      expect(await waitFor(() => !!document.querySelector('.inkahsubs-settings'))).toBe(true);
+      clickToggle('Show double subtitles');
+      await new Promise((r) => setTimeout(r, 20));
+      expect((await storedPrefs()).showNativeDoubled).toBe(true);
+    } finally {
+      tabB.stop();
+    }
+
+    // Back in tab A, which still holds its old snapshot, the size changes
+    document.body.replaceChildren(pageA);
+    (stepperRow('Double subtitles size').querySelector('.-plus') as HTMLElement).click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const stored = await storedPrefs();
+    expect(stored.nativeSubtitleFontSize).toBe(75);
+    expect(stored.showNativeDoubled).toBe(true); // tab B's change survives
+  });
+
+  it('keeps the subtitle lines in place once their pinyin is ready', async () => {
+    await chrome.storage.local.set({
+      videoOverlay: { showNativeDoubled: true, showTransliteration: true, nativeLanguage: 'en' },
+    });
+    controller = new VideoController(makeService(), SETTINGS, {
+      lookup: vi.fn(async () => null),
+      showPopup: vi.fn(),
+      removePopup: vi.fn(),
+      // Everything is cached already, so this resolves at once every time
+      precacheSubtitle: vi.fn(() => Promise.resolve()),
+      getTransliterationForText: vi.fn((text: string) =>
+        text.startsWith('我')
+          ? new Map([[0, 'wǒ'], [1, 'zhǐ']])
+          : new Map<number, string>(),
+      ),
+    });
+    await controller.start();
+    dispatchSubtitleChange('zh-Hans');
+    expect(await waitFor(() => !!document.querySelector('#inkahsubs rt'))).toBe(true);
+    expect(document.querySelector('.inkahsubs-native-line')).not.toBeNull();
+
+    // Over many animation frames, nothing about the cue or pinyin changes,
+    // so the lines must not be rebuilt
+    const wrapper = document.querySelector('#inkahsubs .inkahsubs-subtitles');
+    await new Promise((r) => setTimeout(r, 150));
+    expect(document.querySelector('#inkahsubs .inkahsubs-subtitles')).toBe(wrapper);
   });
 
   it('takes its settings menu down on stop() and never puts it back', async () => {

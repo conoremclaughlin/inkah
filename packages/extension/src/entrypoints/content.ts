@@ -162,6 +162,8 @@ export default defineContentScript({
     // --- Hover detection state ---
     let hoverTimeout: ReturnType<typeof setTimeout> | null = null;
     let lastPopup: HTMLElement | null = null;
+    // The definitions the open popup shows: what the save shortcut saves
+    let lastPopupDefinitions: WordDefinitions[] | null = null;
     // Track the currently hovered text position so popup stays fixed
     let lockedRangeNode: Node | null = null;
     let lockedRangeOffset = -1;
@@ -209,6 +211,7 @@ export default defineContentScript({
         lastPopup.remove();
         lastPopup = null;
       }
+      lastPopupDefinitions = null;
       lockedRangeNode = null;
       lockedRangeOffset = -1;
 
@@ -605,6 +608,17 @@ export default defineContentScript({
       return container;
     }
 
+    /** Replace any open popup with one for `definitions`, anchored at `rect` */
+    function showPopupFor(definitions: WordDefinitions[], rect: DOMRect) {
+      removePopup();
+      lastPopup = createPopupElement(definitions, rect);
+      lastPopupDefinitions = definitions;
+      // Append inside the fullscreen element when active — nodes outside
+      // it don't render while fullscreen
+      ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
+      positionPopup(lastPopup);
+    }
+
     /** Position a popup element after it's been appended to the DOM,
      *  so we can measure its actual height for bottom-edge flipping. */
     function positionPopup(popup: HTMLElement) {
@@ -865,19 +879,14 @@ export default defineContentScript({
           // flight while the user took over (mousedown bumps the
           // generation) or while they made a selection of their own —
           // rendering now would destroy their selection.
-          if (gen !== hoverGeneration) return;
+          if (gen !== hoverGeneration || alive.signal.aborted) return;
           const selNow = window.getSelection();
           if (selNow && !selNow.isCollapsed && !selectionIsOurs(selNow)) return;
 
           if (definitions && definitions.length > 0) {
-            removePopup();
+            showPopupFor(definitions, result.rect);
             lockedRangeNode = result.rangeNode;
             lockedRangeOffset = result.rangeOffset;
-            lastPopup = createPopupElement(definitions, result.rect);
-            // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-            positionPopup(lastPopup);
 
             // Highlight the matched word in the text (old code's setHoverSelection)
             highlightMatchedWord(
@@ -946,12 +955,8 @@ export default defineContentScript({
           );
         },
         showPopup: (definitions: WordDefinitions[], rect: DOMRect) => {
-          removePopup();
-          lastPopup = createPopupElement(definitions, rect);
-          // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-          positionPopup(lastPopup);
+          if (alive.signal.aborted) return;
+          showPopupFor(definitions, rect);
         },
         removePopup,
         precacheSubtitle,
@@ -998,15 +1003,11 @@ export default defineContentScript({
           WordDefinitions[] | null
         >('search/text', { text: selectedText });
 
+        // The extension may have gone while the lookup was in flight
+        if (alive.signal.aborted) return;
         if (definitions && definitions.length > 0) {
           const range = selection.getRangeAt(0);
-          const rect = range.getBoundingClientRect();
-          removePopup();
-          lastPopup = createPopupElement(definitions, rect);
-          // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-          positionPopup(lastPopup);
+          showPopupFor(definitions, range.getBoundingClientRect());
         }
       } catch {}
     }, listenerOptions);
@@ -1033,55 +1034,35 @@ export default defineContentScript({
         return;
       }
 
-      // Save the first definition's word
-      // The popup data is not stored, so we re-lookup from the locked range
-      // This is a basic implementation — sends the currently hovered text
-      if (lockedRangeNode && lockedRangeOffset >= 0) {
-        const textContent = lockedRangeNode.textContent ?? '';
-        const lookupText = textContent.substring(
-          lockedRangeOffset,
-          lockedRangeOffset + 12,
-        );
+      // Save the word the popup shows. Looking it up again from the
+      // hovered text node saved the wrong word on subtitles, where every
+      // character is its own node: the popup showed 你好 and 你 was saved.
+      const def = lastPopupDefinitions?.[0];
+      if (!def) return;
 
-        const lang = settings?.targetLanguage ?? 'zh';
-        const script =
-          lang === 'zh'
-            ? (settings?.characterType?.startsWith('traditional')
-                ? 'traditional'
-                : 'simplified')
-            : 'hangul';
+      const lang = settings?.targetLanguage ?? 'zh';
+      const script =
+        lang === 'zh'
+          ? (settings?.characterType?.startsWith('traditional')
+              ? 'traditional'
+              : 'simplified')
+          : 'hangul';
+      const word =
+        'hangul' in def.word
+          ? (def.word as { hangul: string }).hangul
+          : (def.word as Record<string, string>)[script];
 
-        try {
-          const definitions = await sendToBackground<
-            WordDefinitions[] | null
-          >('search/text', { text: lookupText });
-
-          if (definitions && definitions.length > 0) {
-            const def = definitions[0];
-            const word =
-              'hangul' in def.word
-                ? (def.word as { hangul: string }).hangul
-                : (def.word as Record<string, string>)[script];
-
-            // Detect source type
-            let sourceType: SourceOptions = 'others';
-            if (window.location.hostname.includes('netflix.com'))
-              sourceType = 'netflix';
-            else if (window.location.hostname.includes('youtube.com'))
-              sourceType = 'youtube';
-
-            await sendToBackground('words/toggleSave', {
-              word,
-              language: lang,
-              script,
-              definitions: def.definitions,
-              transliteration: def.transliteration?.pinyin ?? '',
-              writtenAlternatives: def.word,
-              sourceUrl: window.location.href,
-            });
-          }
-        } catch {}
-      }
+      try {
+        await sendToBackground('words/toggleSave', {
+          word,
+          language: lang,
+          script,
+          definitions: def.definitions,
+          transliteration: def.transliteration?.pinyin ?? '',
+          writtenAlternatives: def.word,
+          sourceUrl: window.location.href,
+        });
+      } catch {}
     }, listenerOptions);
 
     // --- Orphaned by an extension reload or update ---

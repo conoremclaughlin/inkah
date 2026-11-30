@@ -12,7 +12,8 @@ import {
 } from './subtitle-utilities';
 import {
   loadOverlayPreferences,
-  saveOverlayPreferences,
+  saveOverlayPreference,
+  type OverlayPreferences,
 } from './overlay-preferences';
 // Purple Inkah logo loaded from extension assets
 
@@ -33,6 +34,16 @@ interface VideoControllerCallbacks {
  * Manages: center subs overlay, right panel, settings icon, progress bar.
  * Mounts UI into Netflix/YouTube player containers.
  */
+/** Compact identity for a pair of ruby annotation maps */
+function annotationKey(
+  primary: Map<number, string> | null,
+  native: Map<number, string> | null,
+): string {
+  const serialize = (map: Map<number, string> | null) =>
+    map ? [...map].map(([i, syllable]) => `${i}:${syllable}`).join(',') : '';
+  return `${serialize(primary)}|${serialize(native)}`;
+}
+
 export class VideoController {
   private service: VideoService;
   private settings: Settings;
@@ -367,11 +378,35 @@ export class VideoController {
       .join(' ');
   }
 
+  /**
+   * Both lines' text for the cues on screen. The render loop asks every
+   * frame, so this is recomputed only when the active cues, the double
+   * track or the double-subtitle toggle change.
+   */
+  private getLineTexts(activeCues: SubtitleCue[]): { text: string; nativeText: string } {
+    const sameCues =
+      activeCues.length === this.lastActiveCues.length &&
+      activeCues.every((cue, i) => cue === this.lastActiveCues[i]);
+    if (
+      !sameCues ||
+      this.nativeCues !== this.lastNativeTrack ||
+      this.showNativeDoubled !== this.lastShowNativeDoubled
+    ) {
+      this.lastActiveCues = activeCues;
+      this.lastNativeTrack = this.nativeCues;
+      this.lastShowNativeDoubled = this.showNativeDoubled;
+      this.lastLineTexts = {
+        text: activeCues.map((c) => getCleanSubText(c.text)).join('\n'),
+        nativeText: this.getNativeText(activeCues),
+      };
+    }
+    return this.lastLineTexts;
+  }
+
   private renderCenterSubs(activeCues: SubtitleCue[]) {
     if (!this.subsContainer) return;
 
-    const text = activeCues.map((c) => getCleanSubText(c.text)).join('\n');
-    const nativeText = this.getNativeText(activeCues);
+    const { text, nativeText } = this.getLineTexts(activeCues);
     // Key on both lines: two primary cues can share text but not partners
     const renderKey = `${text}\u0000${nativeText}`;
     if (renderKey === this.currentText) return;
@@ -385,6 +420,10 @@ export class VideoController {
     this.subsContainer.innerHTML = '';
     if (!text) return;
 
+    // Transliteration from the definitions cached so far
+    const primaryTranslit = this.getTransliterationMap(text);
+    const nativeTranslit = nativeText ? this.getTransliterationMap(nativeText) : null;
+
     // Pre-cache definitions for both lines so hover is instant — the study
     // language can be on either one
     const pendingCaches: Promise<void>[] = [];
@@ -394,11 +433,18 @@ export class VideoController {
       if (cacheResult instanceof Promise) pendingCaches.push(cacheResult);
     }
     if (this.showTransliteration && pendingCaches.length > 0) {
+      const annotationsAtRender = annotationKey(primaryTranslit, nativeTranslit);
       Promise.all(pendingCaches).then(() => {
-        // Re-render once definitions arrive so the ruby annotations appear
-        if (this.showTransliteration && this.currentText === renderKey) {
-          this.currentText = '';
-        }
+        // Re-render when the newly arrived definitions change the ruby
+        // annotations, and only then. An all-cached line still resolves a
+        // promise, so re-rendering on every completion rebuilt both lines
+        // on every frame.
+        if (!this.showTransliteration || this.currentText !== renderKey) return;
+        const annotationsNow = annotationKey(
+          this.getTransliterationMap(text),
+          nativeText ? this.getTransliterationMap(nativeText) : null,
+        );
+        if (annotationsNow !== annotationsAtRender) this.currentText = '';
       });
     }
 
@@ -408,7 +454,6 @@ export class VideoController {
 
     // Primary lines. Transliteration positions index the joined text, so
     // each line starts where the previous one ended plus its '\n'.
-    const primaryTranslit = this.getTransliterationMap(text);
     const primaryDiv = document.createElement('div');
     primaryDiv.style.fontSize = `${this.computeLineFontSize(this.subFontSize)}px`;
     let lineStart = 0;
@@ -422,12 +467,7 @@ export class VideoController {
 
     // Double subtitles: hoverable words too, with their own size
     if (nativeText) {
-      const nativeLine = this.renderSubtitleLine(
-        nativeText,
-        lang,
-        this.getTransliterationMap(nativeText),
-        0,
-      );
+      const nativeLine = this.renderSubtitleLine(nativeText, lang, nativeTranslit, 0);
       nativeLine.classList.add('inkahsubs-native-line');
       nativeLine.style.fontSize = `${this.computeLineFontSize(this.nativeSubtitleFontSize)}px`;
       wrapper.appendChild(nativeLine);
@@ -658,6 +698,11 @@ export class VideoController {
   private playerObserver: MutationObserver | null = null;
   /** Set by stop(); async work that finishes afterwards must not mount anything */
   private stopped = false;
+  // Memo for getLineTexts
+  private lastActiveCues: SubtitleCue[] = [];
+  private lastNativeTrack: SubtitleCue[] | null = null;
+  private lastShowNativeDoubled = false;
+  private lastLineTexts = { text: '', nativeText: '' };
   /** Waits for the player to appear when it isn't in the DOM yet */
   private bodyObserver: MutationObserver | null = null;
 
@@ -822,20 +867,20 @@ export class VideoController {
     content.appendChild(this.makeSettingsToggle('Show double subtitles', this.showNativeDoubled, (v) => {
       this.showNativeDoubled = v;
       this.currentText = ''; // force re-render
-      this.savePreferences();
+      this.savePreference({ showNativeDoubled: v });
     }));
 
     // Show transliteration
     content.appendChild(this.makeSettingsToggle('Show transliteration', this.showTransliteration, (v) => {
       this.showTransliteration = v;
       this.currentText = '';
-      this.savePreferences();
+      this.savePreference({ showTransliteration: v });
     }));
 
     // Auto-pause
     content.appendChild(this.makeSettingsToggle('Auto pause when hovering subtitles', this.autoPause, (v) => {
       this.autoPause = v;
-      this.savePreferences();
+      this.savePreference({ autoPause: v });
     }));
 
     // Show progress bar
@@ -844,7 +889,7 @@ export class VideoController {
       if (this.progressBar) {
         this.progressBar.style.display = v ? '' : 'none';
       }
-      this.savePreferences();
+      this.savePreference({ showProgressBar: v });
     }));
 
     // Right panel
@@ -856,7 +901,7 @@ export class VideoController {
         const container = this.findPlayerContainer();
         if (container) this.mountRightPanel(container);
         this.renderRightPanel();
-        this.savePreferences();
+        this.savePreference({ showRightPanel: v });
       }),
     );
 
@@ -871,7 +916,7 @@ export class VideoController {
       this.makeSettingsToggle('Subtitles background', this.showBackground, (v) => {
         this.showBackground = v;
         this.currentText = '';
-        this.savePreferences();
+        this.savePreference({ showBackground: v });
       }),
     );
 
@@ -881,7 +926,10 @@ export class VideoController {
         'Subtitles size',
         { min: 60, max: 200 },
         () => this.subFontSize,
-        (percent) => { this.subFontSize = percent; },
+        (percent) => {
+          this.subFontSize = percent;
+          this.savePreference({ subFontSize: percent });
+        },
       ),
     );
     content.appendChild(
@@ -889,7 +937,10 @@ export class VideoController {
         'Double subtitles size',
         { min: 40, max: 200 },
         () => this.nativeSubtitleFontSize,
-        (percent) => { this.nativeSubtitleFontSize = percent; },
+        (percent) => {
+          this.nativeSubtitleFontSize = percent;
+          this.savePreference({ nativeSubtitleFontSize: percent });
+        },
       ),
     );
 
@@ -929,7 +980,7 @@ export class VideoController {
 
       select.addEventListener('change', async () => {
         this.nativeLanguage = select.value;
-        this.savePreferences();
+        this.savePreference({ nativeLanguage: this.nativeLanguage });
         try {
           this.nativeCues = await this.service.getSubs(this.nativeLanguage);
           this.currentText = ''; // force re-render
@@ -972,7 +1023,6 @@ export class VideoController {
       setPercent(next);
       valueEl.textContent = `${next}%`;
       this.currentText = ''; // force re-render with the new size
-      this.savePreferences();
     };
     row.querySelector('.-minus')!.addEventListener('click', () => step(-5));
     row.querySelector('.-plus')!.addEventListener('click', () => step(5));
@@ -994,18 +1044,13 @@ export class VideoController {
     this.showRightPanel = stored.showRightPanel ?? this.showRightPanel;
   }
 
-  private savePreferences() {
-    void saveOverlayPreferences({
-      subFontSize: this.subFontSize,
-      nativeSubtitleFontSize: this.nativeSubtitleFontSize,
-      showNativeDoubled: this.showNativeDoubled,
-      nativeLanguage: this.nativeLanguage,
-      showBackground: this.showBackground,
-      showTransliteration: this.showTransliteration,
-      autoPause: this.autoPause,
-      showProgressBar: this.showProgressBar,
-      showRightPanel: this.showRightPanel,
-    });
+  /**
+   * Store only the setting the user just changed. Saving this instance's
+   * whole snapshot let a tab opened earlier overwrite settings changed in
+   * another tab since.
+   */
+  private savePreference(patch: Partial<OverlayPreferences>) {
+    void saveOverlayPreference(patch);
   }
 
   /** Create a settings toggle row matching old extension's DOM structure */

@@ -40,8 +40,12 @@ const MIN_FALLBACK_OVERLAP_SHARE = 0.3;
  *
  * A secondary cue belongs when its midpoint falls inside the primary range,
  * so one long primary line can still gather the two short lines it was split
- * into. When the tracks are offset and no midpoint lands inside, the single
- * cue overlapping the range most is used, if it covers a real share of it.
+ * into. When the tracks are offset and no midpoint lands inside, the fallback
+ * is the single cue with the largest overlap as a share of the shorter of the
+ * two spans (not the most seconds of overlap), used only when that share is
+ * at least MIN_FALLBACK_OVERLAP_SHARE. Ranking by share keeps a short cue
+ * that sits almost entirely inside the line ahead of a long neighbour that
+ * merely shares more seconds with it.
  *
  * Neighbours that only graze the range are dropped. The previous ±2 s window
  * pulled two or three neighbouring cues under every primary line.

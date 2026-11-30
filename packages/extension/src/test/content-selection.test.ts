@@ -33,7 +33,11 @@ const WO_DEFINITION = {
   definitions: ['I; me'],
 } as unknown as WordDefinitions;
 
-let searchResult: WordDefinitions[] | null = null;
+// The search/text answer: fixed, or computed from the looked-up text
+let searchResult:
+  | WordDefinitions[]
+  | null
+  | ((text: string) => WordDefinitions[] | null) = null;
 // When set, search/text responses are held until this promise resolves —
 // used to simulate a lookup already in flight when the user starts selecting
 let searchGate: Promise<void> | null = null;
@@ -72,13 +76,18 @@ beforeAll(async () => {
     onDisconnect: { addListener: () => {} },
   });
   (chrome.runtime as unknown as Record<string, unknown>).sendMessage = vi.fn(
-    async (message: { type: string }) => {
+    async (message: { type: string; payload?: { text?: string } }) => {
       switch (message.type) {
         case 'settings/get':
           return { data: SETTINGS };
         case 'search/text':
           if (searchGate) await searchGate;
-          return { data: searchResult };
+          return {
+            data:
+              typeof searchResult === 'function'
+                ? searchResult(message.payload?.text ?? '')
+                : searchResult,
+          };
         case 'search/batch':
           return { data: {} };
         default:
@@ -439,6 +448,33 @@ describe('user text selection survives Inkah hover (copy/paste regression)', () 
       await settle();
 
       expect(toggleSaveCount()).toBe(before + 1);
+    });
+
+    it('saves the word the popup shows when it spans per-character subtitle spans', async () => {
+      // Subtitle lines put every character in its own span, so the word
+      // shown (你好) runs across two text nodes
+      document.body.innerHTML =
+        '<p id="text"><span class="inkahsubs-word">你</span><span class="inkahsubs-word">好</span></p>';
+      const first = document.querySelector('#text span')!.firstChild!;
+      const entry = (word: string) =>
+        ({
+          word: { traditional: word, simplified: word },
+          transliteration: { pinyin: word === '你好' ? 'ni3 hao3' : 'ni3' },
+          definitions: [word === '你好' ? 'hello' : 'you'],
+        }) as unknown as WordDefinitions;
+      searchResult = (text) => [entry(text.startsWith('你好') ? '你好' : '你')];
+      stubCaretHit(caretAt(first, 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')?.textContent).toContain('hello');
+
+      press({ key: 's' });
+      await settle();
+
+      const saves = (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls
+        .map(([message]) => message as { type: string; payload: { word: string } })
+        .filter((message) => message.type === 'words/toggleSave');
+      expect(saves.at(-1)?.payload.word).toBe('你好');
     });
   });
 
