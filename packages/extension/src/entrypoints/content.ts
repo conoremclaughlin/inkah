@@ -32,17 +32,39 @@ export default defineContentScript({
   runAt: 'document_idle',
 
   async main() {
+    // Aborted when this copy of the script is orphaned: the extension was
+    // reloaded or updated while the tab stayed open. Chrome doesn't inject
+    // the new version into tabs that are already open, and the old copy can
+    // no longer reach the background, so every lookup fails silently. Every
+    // page listener below is tied to this signal so the old copy stands down
+    // (see standDown at the end).
+    const alive = new AbortController();
+    const listenerOptions = { signal: alive.signal };
+
+    /** True once the extension this script belongs to is gone */
+    function isOrphaned(): boolean {
+      try {
+        return !chrome.runtime?.id;
+      } catch {
+        return true;
+      }
+    }
+
     // Keepalive port — keeps the service worker alive while this tab exists.
     // Reconnects aggressively on disconnect (SPA navigations on Netflix/YouTube
-    // can cause the port to close).
+    // can cause the port to close), unless the extension itself is gone.
     function connectKeepalive() {
       try {
         const port = chrome.runtime.connect({ name: 'keepalive' });
         port.onDisconnect.addListener(() => {
+          if (isOrphaned()) {
+            alive.abort();
+            return;
+          }
           setTimeout(connectKeepalive, 500);
         });
       } catch {
-        // Extension context invalidated — stop trying
+        if (isOrphaned()) alive.abort();
       }
     }
     connectKeepalive();
@@ -140,6 +162,14 @@ export default defineContentScript({
     // --- Hover detection state ---
     let hoverTimeout: ReturnType<typeof setTimeout> | null = null;
     let lastPopup: HTMLElement | null = null;
+    // What the open popup shows, with the language and script it was shown
+    // in: exactly what the save shortcut saves, even if the settings change
+    // (say, in another tab) while the popup is open
+    let lastPopupSave: {
+      definition: WordDefinitions;
+      language: SupportedLanguages;
+      script: 'simplified' | 'traditional' | 'hangul';
+    } | null = null;
     // Track the currently hovered text position so popup stays fixed
     let lockedRangeNode: Node | null = null;
     let lockedRangeOffset = -1;
@@ -187,6 +217,7 @@ export default defineContentScript({
         lastPopup.remove();
         lastPopup = null;
       }
+      lastPopupSave = null;
       lockedRangeNode = null;
       lockedRangeOffset = -1;
 
@@ -583,6 +614,28 @@ export default defineContentScript({
       return container;
     }
 
+    /** Replace any open popup with one for `definitions`, anchored at `rect` */
+    function showPopupFor(definitions: WordDefinitions[], rect: DOMRect) {
+      removePopup();
+      lastPopup = createPopupElement(definitions, rect);
+      const definition = definitions[0];
+      const language: SupportedLanguages = 'hangul' in definition.word ? 'ko' : 'zh';
+      lastPopupSave = {
+        definition,
+        language,
+        script:
+          language === 'ko'
+            ? 'hangul'
+            : settings?.characterType?.startsWith('traditional')
+              ? 'traditional'
+              : 'simplified',
+      };
+      // Append inside the fullscreen element when active — nodes outside
+      // it don't render while fullscreen
+      ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
+      positionPopup(lastPopup);
+    }
+
     /** Position a popup element after it's been appended to the DOM,
      *  so we can measure its actual height for bottom-edge flipping. */
     function positionPopup(popup: HTMLElement) {
@@ -843,19 +896,14 @@ export default defineContentScript({
           // flight while the user took over (mousedown bumps the
           // generation) or while they made a selection of their own —
           // rendering now would destroy their selection.
-          if (gen !== hoverGeneration) return;
+          if (gen !== hoverGeneration || alive.signal.aborted) return;
           const selNow = window.getSelection();
           if (selNow && !selNow.isCollapsed && !selectionIsOurs(selNow)) return;
 
           if (definitions && definitions.length > 0) {
-            removePopup();
+            showPopupFor(definitions, result.rect);
             lockedRangeNode = result.rangeNode;
             lockedRangeOffset = result.rangeOffset;
-            lastPopup = createPopupElement(definitions, result.rect);
-            // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-            positionPopup(lastPopup);
 
             // Highlight the matched word in the text (old code's setHoverSelection)
             highlightMatchedWord(
@@ -869,7 +917,9 @@ export default defineContentScript({
             removePopup();
           }
         } catch {
-          // Silently fail on lookup errors
+          // Lookup errors stay silent, except the one that never recovers:
+          // the extension was reloaded or updated under this tab
+          if (isOrphaned()) alive.abort();
         }
       }, delay);
     }
@@ -884,9 +934,9 @@ export default defineContentScript({
       }
     }
 
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('click', handleClick);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousemove', handleMouseMove, listenerOptions);
+    document.addEventListener('click', handleClick, listenerOptions);
+    document.addEventListener('keydown', handleKeyDown, listenerOptions);
     // The user pressing the mouse button takes ownership of the selection:
     // whatever selection exists after this point is theirs, not our
     // hover highlight (the browser collapses/replaces it on mousedown).
@@ -897,7 +947,7 @@ export default defineContentScript({
         ownedRange = null;
         hoverGeneration++;
       }
-    });
+    }, listenerOptions);
 
     // --- Netflix dark mode auto-detection ---
     const isNetflix = window.location.hostname.includes('netflix.com');
@@ -922,12 +972,8 @@ export default defineContentScript({
           );
         },
         showPopup: (definitions: WordDefinitions[], rect: DOMRect) => {
-          removePopup();
-          lastPopup = createPopupElement(definitions, rect);
-          // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-          positionPopup(lastPopup);
+          if (alive.signal.aborted) return;
+          showPopupFor(definitions, rect);
         },
         removePopup,
         precacheSubtitle,
@@ -974,22 +1020,26 @@ export default defineContentScript({
           WordDefinitions[] | null
         >('search/text', { text: selectedText });
 
+        // The extension may have gone while the lookup was in flight
+        if (alive.signal.aborted) return;
         if (definitions && definitions.length > 0) {
           const range = selection.getRangeAt(0);
-          const rect = range.getBoundingClientRect();
-          removePopup();
-          lastPopup = createPopupElement(definitions, rect);
-          // Append inside the fullscreen element when active — nodes outside
-          // it don't render while fullscreen
-          ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(lastPopup);
-          positionPopup(lastPopup);
+          showPopupFor(definitions, range.getBoundingClientRect());
         }
       } catch {}
-    });
+    }, listenerOptions);
 
     // --- Save word shortcut (s or b key while popup is visible) ---
+    // Only a bare s or b counts. With Cmd/Ctrl/Alt/Shift held the key belongs
+    // to someone else's shortcut (Cmd+S, a tab manager, the site's own keys),
+    // and auto-repeat is a held key, not a second save. This listener never
+    // stops propagation or prevents the default, so every shortcut still
+    // reaches the browser and the page.
     document.addEventListener('keydown', async (e) => {
-      if (e.key !== 's' && e.key !== 'b') return;
+      const key = e.key?.toLowerCase();
+      if (key !== 's' && key !== 'b') return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (e.repeat || e.isComposing) return;
       if (!lastPopup) return;
       // Don't trigger if typing in an input
       const target = e.target as HTMLElement;
@@ -1001,55 +1051,88 @@ export default defineContentScript({
         return;
       }
 
-      // Save the first definition's word
-      // The popup data is not stored, so we re-lookup from the locked range
-      // This is a basic implementation — sends the currently hovered text
-      if (lockedRangeNode && lockedRangeOffset >= 0) {
-        const textContent = lockedRangeNode.textContent ?? '';
-        const lookupText = textContent.substring(
-          lockedRangeOffset,
-          lockedRangeOffset + 12,
-        );
+      // Save the word the popup shows, in the language and script it shows
+      // it in. Looking it up again from the hovered text node saved the
+      // wrong word on subtitles, where every character is its own node (the
+      // popup showed 你好 and 你 was saved), and reading the language from
+      // the current settings sent no word at all after a switch to Korean.
+      if (!lastPopupSave) return;
+      const { definition: def, language, script } = lastPopupSave;
+      const word =
+        language === 'ko'
+          ? (def.word as { hangul: string }).hangul
+          : (def.word as Record<string, string>)[script];
 
-        const lang = settings?.targetLanguage ?? 'zh';
-        const script =
-          lang === 'zh'
-            ? (settings?.characterType?.startsWith('traditional')
-                ? 'traditional'
-                : 'simplified')
-            : 'hangul';
+      try {
+        await sendToBackground('words/toggleSave', {
+          word,
+          language,
+          script,
+          definitions: def.definitions,
+          transliteration: def.transliteration?.pinyin ?? '',
+          writtenAlternatives: def.word,
+          sourceUrl: window.location.href,
+        });
+      } catch {}
+    }, listenerOptions);
 
-        try {
-          const definitions = await sendToBackground<
-            WordDefinitions[] | null
-          >('search/text', { text: lookupText });
+    // --- Orphaned by an extension reload or update ---
+    // The page listeners are already gone (they share the signal). Take down
+    // the video overlay so the site's own subtitles come back, then tell the
+    // user once, on their next hover over study-language text, that a
+    // refresh brings Inkah back. Before this, hover just went dead on every
+    // tab that was open across a reload, with no hint why.
+    function standDown() {
+      if (hoverTimeout) clearTimeout(hoverTimeout);
+      activeVideoController?.stop();
+      activeVideoController = null;
+      removePopup();
 
-          if (definitions && definitions.length > 0) {
-            const def = definitions[0];
-            const word =
-              'hangul' in def.word
-                ? (def.word as { hangul: string }).hangul
-                : (def.word as Record<string, string>)[script];
+      const onStaleHover = (e: MouseEvent) => {
+        if (!(settings?.isEnabled ?? true) || !isHoverKeyPressed(e)) return;
+        const hit = getCharAtPoint(e.clientX, e.clientY);
+        if (!hit) return;
+        document.removeEventListener('mousemove', onStaleHover);
+        showRefreshNotice(hit.rect);
+      };
+      document.addEventListener('mousemove', onStaleHover);
+    }
 
-            // Detect source type
-            let sourceType: SourceOptions = 'others';
-            if (window.location.hostname.includes('netflix.com'))
-              sourceType = 'netflix';
-            else if (window.location.hostname.includes('youtube.com'))
-              sourceType = 'youtube';
+    function showRefreshNotice(rect: DOMRect) {
+      const isDark = settings?.isDarkModeOn ?? false;
+      const notice = document.createElement('div');
+      notice.id = 'inkah-refresh-notice';
+      notice.textContent =
+        'Inkah was updated. Refresh this page to look up words here again.';
+      notice.style.cssText = `
+        position: fixed;
+        z-index: 2147483647;
+        left: -9999px;
+        top: -9999px;
+        max-width: 320px;
+        background: ${isDark ? '#262626' : '#ffffff'};
+        color: ${isDark ? '#e0e0e0' : '#333333'};
+        border: 1px solid ${isDark ? '#444' : '#ccc'};
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        box-shadow: 0 4px 12px rgba(0,0,0,${isDark ? '0.4' : '0.15'});
+      `;
+      notice.dataset.anchorTop = String(rect.top);
+      notice.dataset.anchorBottom = String(rect.bottom);
+      notice.dataset.anchorLeft = String(rect.left);
+      notice.dataset.anchorRight = String(rect.right);
+      ((document.fullscreenElement as HTMLElement | null) ?? document.body).appendChild(notice);
+      positionPopup(notice);
 
-            await sendToBackground('words/toggleSave', {
-              word,
-              language: lang,
-              script,
-              definitions: def.definitions,
-              transliteration: def.transliteration?.pinyin ?? '',
-              writtenAlternatives: def.word,
-              sourceUrl: window.location.href,
-            });
-          }
-        } catch {}
-      }
-    });
+      const dismiss = () => notice.remove();
+      setTimeout(dismiss, 8000);
+      document.addEventListener('mousedown', dismiss, { once: true });
+    }
+
+    alive.signal.addEventListener('abort', standDown, { once: true });
+    if (alive.signal.aborted) standDown();
   },
 });
