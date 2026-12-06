@@ -12,6 +12,9 @@
  * 2. A selection must survive while drag-selecting (mouse button held)
  * 3. removePopup (e.g. via click) must not clear a user-made selection
  * 4. Our own hover highlight must still be created and cleaned up
+ *
+ * The same harness also pins the popup's headword colors and the s/b save
+ * shortcut (bare keys only; never blocks anyone else's shortcut).
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 
@@ -30,10 +33,21 @@ const WO_DEFINITION = {
   definitions: ['I; me'],
 } as unknown as WordDefinitions;
 
-let searchResult: WordDefinitions[] | null = null;
+// The search/text answer: fixed, or computed from the looked-up text
+let searchResult:
+  | WordDefinitions[]
+  | null
+  | ((text: string) => WordDefinitions[] | null) = null;
 // When set, search/text responses are held until this promise resolves —
 // used to simulate a lookup already in flight when the user starts selecting
 let searchGate: Promise<void> | null = null;
+
+// The content script's chrome.storage.onChanged listeners, so a test can
+// change a setting the way another tab would
+const storageListeners: Array<(changes: Record<string, { newValue: unknown }>) => void> = [];
+function changeSetting(key: string, value: unknown) {
+  for (const listener of storageListeners) listener({ [key]: { newValue: value } });
+}
 
 /** Let the hover setTimeout(0) + async lookup settle. */
 async function settle(ms = 40) {
@@ -68,14 +82,22 @@ beforeAll(async () => {
   (chrome.runtime as unknown as Record<string, unknown>).connect = () => ({
     onDisconnect: { addListener: () => {} },
   });
+  (chrome.storage.onChanged as unknown as Record<string, unknown>).addListener = (
+    listener: (typeof storageListeners)[number],
+  ) => storageListeners.push(listener);
   (chrome.runtime as unknown as Record<string, unknown>).sendMessage = vi.fn(
-    async (message: { type: string }) => {
+    async (message: { type: string; payload?: { text?: string } }) => {
       switch (message.type) {
         case 'settings/get':
           return { data: SETTINGS };
         case 'search/text':
           if (searchGate) await searchGate;
-          return { data: searchResult };
+          return {
+            data:
+              typeof searchResult === 'function'
+                ? searchResult(message.payload?.text ?? '')
+                : searchResult,
+          };
         case 'search/batch':
           return { data: {} };
         default:
@@ -381,6 +403,122 @@ describe('user text selection survives Inkah hover (copy/paste regression)', () 
       (s) => s.style.fontWeight === 'bold',
     )!;
     expect(['#e0e0e0', 'rgb(224, 224, 224)']).toContain(headword.style.color);
+  });
+
+  describe('save shortcut (s / b while the popup is open)', () => {
+    const toggleSaveCount = () =>
+      (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(
+        ([message]) => (message as { type: string }).type === 'words/toggleSave',
+      ).length;
+
+    async function hoverToOpenPopup() {
+      document.body.innerHTML = '<p id="text">我只要汪星人</p>';
+      searchResult = [WO_DEFINITION];
+      stubCaretHit(caretAt(textNode(), 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')).not.toBeNull();
+    }
+
+    /** Press a key on the page; report whether it was blocked on the way */
+    function press(init: KeyboardEventInit) {
+      let reachedWindow = false;
+      const onWindow = () => { reachedWindow = true; };
+      window.addEventListener('keydown', onWindow);
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      document.getElementById('text')!.dispatchEvent(event);
+      window.removeEventListener('keydown', onWindow);
+      return { reachedWindow, defaultPrevented: event.defaultPrevented };
+    }
+
+    it('ignores s and b with a modifier held (Cmd+S, Ctrl+S, Cmd+B, Alt+B, Shift+S) and never blocks them', async () => {
+      await hoverToOpenPopup();
+      const before = toggleSaveCount();
+
+      for (const init of [
+        { key: 's', metaKey: true },
+        { key: 's', ctrlKey: true },
+        { key: 'b', metaKey: true },
+        { key: 'b', altKey: true },
+        { key: 'S', shiftKey: true },
+      ]) {
+        const result = press(init);
+        expect(result).toEqual({ reachedWindow: true, defaultPrevented: false });
+      }
+      await settle();
+
+      expect(toggleSaveCount()).toBe(before);
+    });
+
+    it('a bare s still saves the hovered word, and the key still reaches the page', async () => {
+      await hoverToOpenPopup();
+      const before = toggleSaveCount();
+
+      expect(press({ key: 's' })).toEqual({ reachedWindow: true, defaultPrevented: false });
+      await settle();
+
+      expect(toggleSaveCount()).toBe(before + 1);
+    });
+
+    it('saves the word the popup shows when it spans per-character subtitle spans', async () => {
+      // Subtitle lines put every character in its own span, so the word
+      // shown (你好) runs across two text nodes
+      document.body.innerHTML =
+        '<p id="text"><span class="inkahsubs-word">你</span><span class="inkahsubs-word">好</span></p>';
+      const first = document.querySelector('#text span')!.firstChild!;
+      const entry = (word: string) =>
+        ({
+          word: { traditional: word, simplified: word },
+          transliteration: { pinyin: word === '你好' ? 'ni3 hao3' : 'ni3' },
+          definitions: [word === '你好' ? 'hello' : 'you'],
+        }) as unknown as WordDefinitions;
+      searchResult = (text) => [entry(text.startsWith('你好') ? '你好' : '你')];
+      stubCaretHit(caretAt(first, 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')?.textContent).toContain('hello');
+
+      press({ key: 's' });
+      await settle();
+
+      const saves = (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls
+        .map(([message]) => message as { type: string; payload: { word: string } })
+        .filter((message) => message.type === 'words/toggleSave');
+      expect(saves.at(-1)?.payload.word).toBe('你好');
+    });
+
+    it('saves a Chinese popup as Chinese even if the study language changes while it is open', async () => {
+      document.body.innerHTML = '<p id="text">你好</p>';
+      searchResult = [
+        {
+          word: { traditional: '你好', simplified: '你好' },
+          transliteration: { pinyin: 'ni3 hao3' },
+          definitions: ['hello'],
+        } as unknown as WordDefinitions,
+      ];
+      stubCaretHit(caretAt(textNode(), 0));
+      mouse('mousemove', { buttons: 0 });
+      await settle();
+      expect(document.getElementById('inkah-popup')).not.toBeNull();
+
+      // Another tab switches the study language to Korean
+      changeSetting('targetLanguage', 'ko');
+      try {
+        press({ key: 's' });
+        await settle();
+      } finally {
+        changeSetting('targetLanguage', 'zh');
+      }
+
+      const saves = (chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mock.calls
+        .map(([message]) => message as { type: string; payload: Record<string, unknown> })
+        .filter((message) => message.type === 'words/toggleSave');
+      expect(saves.at(-1)?.payload).toMatchObject({
+        word: '你好',
+        language: 'zh',
+        script: 'simplified',
+      });
+    });
   });
 
   it('still creates and cleans up its OWN hover highlight on target text', async () => {

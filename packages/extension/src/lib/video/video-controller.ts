@@ -5,11 +5,16 @@ import {
   getCleanSubText,
   getSubsForCurrentTime,
   getNativeSubsForTimeRange,
+  hasTargetLanguageText,
   tokenizeSubtitle,
-  getLookupText,
   isNetflix,
   isYouTube,
 } from './subtitle-utilities';
+import {
+  loadOverlayPreferences,
+  saveOverlayPreference,
+  type OverlayPreferences,
+} from './overlay-preferences';
 // Purple Inkah logo loaded from extension assets
 
 type LookupFn = (text: string) => Promise<WordDefinitions[] | null>;
@@ -29,6 +34,16 @@ interface VideoControllerCallbacks {
  * Manages: center subs overlay, right panel, settings icon, progress bar.
  * Mounts UI into Netflix/YouTube player containers.
  */
+/** Compact identity for a pair of ruby annotation maps */
+function annotationKey(
+  primary: Map<number, string> | null,
+  native: Map<number, string> | null,
+): string {
+  const serialize = (map: Map<number, string> | null) =>
+    map ? [...map].map(([i, syllable]) => `${i}:${syllable}`).join(',') : '';
+  return `${serialize(primary)}|${serialize(native)}`;
+}
+
 export class VideoController {
   private service: VideoService;
   private settings: Settings;
@@ -52,6 +67,9 @@ export class VideoController {
   private showNativeDoubled = false;
   private nativeLanguage = navigator.language.split('-')[0];
   private subFontSize = 110;
+  // Same percentage scale as subFontSize: equal values render equal sizes.
+  // 70 keeps the double line's long-standing default look (75% of a 110% base).
+  private nativeSubtitleFontSize = 70;
   private autoPause = true;
   private wasAutoPaused = false;
   private enabled = true;
@@ -104,6 +122,10 @@ export class VideoController {
   }
 
   async start() {
+    this.stopped = false;
+    // Stored menu settings first: the settings menu is built from them
+    await this.loadPreferences();
+    if (this.stopped) return;
     this.injectStyles();
     document.documentElement.classList.add('inkahsubs-enable');
 
@@ -133,7 +155,21 @@ export class VideoController {
   }
 
   stop() {
+    this.stopped = true;
     cancelAnimationFrame(this.animFrame);
+    // A stopped controller must stay stopped. Left running, the player
+    // observer re-mounted a settings menu built from this instance's state
+    // into whatever page came next.
+    this.playerObserver?.disconnect();
+    this.playerObserver = null;
+    this.bodyObserver?.disconnect();
+    this.bodyObserver = null;
+    if (this.settingsTransitionTimer) {
+      clearTimeout(this.settingsTransitionTimer);
+      this.settingsTransitionTimer = null;
+    }
+    this.settingsEl?.remove();
+    this.settingsEl = null;
     document.documentElement.classList.remove('inkahsubs-enable');
     this.setActive(false);
     this.unmountAll();
@@ -192,6 +228,9 @@ export class VideoController {
           this.nativeCues = [];
         }
       }
+
+      // stop() may have run while the subtitles were loading
+      if (this.stopped) return;
 
       if (this.cues.length > 0 && this.enabled) {
         this.setActive(true);
@@ -288,14 +327,14 @@ export class VideoController {
     this.subsContainer = document.createElement('div');
     this.subsContainer.id = 'inkahsubs';
 
-    // Auto-pause when hovering the target-language subtitle lines — that's
-    // where the user studies words and needs a still frame. The secondary
-    // native-language line is just read, so hovering it does NOT pause.
+    // Auto-pause when hovering a line in the study language — that's where
+    // the user looks words up and needs a still frame. It can be either
+    // line: Chinese primary, or English primary with Chinese double
+    // subtitles. A line in the user's own language is just read: no pause.
     this.subsContainer.addEventListener('mouseover', (e) => {
       if (!this.autoPause) return;
       const target = e.target as HTMLElement;
-      if (target.closest('.inkahsubs-native-line')) return;
-      if (!target.closest('.inkahsubs-subtitles__sub')) return;
+      if (!target.closest('.inkahsubs-study-line')) return;
       const video = document.querySelector('video');
       if (video && !video.paused) {
         this.wasAutoPaused = true;
@@ -312,112 +351,184 @@ export class VideoController {
     container.appendChild(this.subsContainer);
   }
 
-  /** Compute responsive font size from percentage and video width (old code pattern) */
-  private computeFontSize(): number {
+  /**
+   * Rendered px for a subtitle line at `percent` on the shared size scale,
+   * responsive to the video width (old code pattern). Both lines use this
+   * scale, so equal percentages render equal sizes.
+   */
+  private computeLineFontSize(percent: number): number {
     const video = this.service.findVideo();
     const clientWidth = video?.clientWidth ?? 1024;
     const minFontSize = clientWidth > 1000 ? 28 : 24;
-    return Math.round(
-      Math.max(
-        ((clientWidth / 100) * this.subFontSize) / 43,
-        minFontSize * (this.subFontSize / 100),
-      ),
+    const base = Math.max(
+      ((clientWidth / 100) * percent) / 43,
+      minFontSize * (percent / 100),
     );
+    // The primary line has always rendered at 120% of this base size
+    return Math.round(base * 1.2);
+  }
+
+  /** Double-subtitle text for the primary cues on screen ('' when off) */
+  private getNativeText(activeCues: SubtitleCue[]): string {
+    if (!this.showNativeDoubled || activeCues.length === 0) return '';
+    const start = Math.min(...activeCues.map((cue) => cue.start));
+    const end = Math.max(...activeCues.map((cue) => cue.end));
+    return getNativeSubsForTimeRange(this.nativeCues, start, end)
+      .map((cue) => getCleanSubText(cue.text))
+      .join(' ');
+  }
+
+  /**
+   * Both lines' text for the cues on screen. The render loop asks every
+   * frame, so this is recomputed only when the active cues, the double
+   * track or the double-subtitle toggle change.
+   */
+  private getLineTexts(activeCues: SubtitleCue[]): { text: string; nativeText: string } {
+    const sameCues =
+      activeCues.length === this.lastActiveCues.length &&
+      activeCues.every((cue, i) => cue === this.lastActiveCues[i]);
+    if (
+      !sameCues ||
+      this.nativeCues !== this.lastNativeTrack ||
+      this.showNativeDoubled !== this.lastShowNativeDoubled
+    ) {
+      this.lastActiveCues = activeCues;
+      this.lastNativeTrack = this.nativeCues;
+      this.lastShowNativeDoubled = this.showNativeDoubled;
+      this.lastLineTexts = {
+        text: activeCues.map((c) => getCleanSubText(c.text)).join('\n'),
+        nativeText: this.getNativeText(activeCues),
+      };
+    }
+    return this.lastLineTexts;
   }
 
   private renderCenterSubs(activeCues: SubtitleCue[]) {
     if (!this.subsContainer) return;
 
-    const text = activeCues.map((c) => getCleanSubText(c.text)).join('\n');
-    if (text === this.currentText) return;
+    const { text, nativeText } = this.getLineTexts(activeCues);
+    // Key on both lines: two primary cues can share text but not partners
+    const renderKey = `${text}\u0000${nativeText}`;
+    if (renderKey === this.currentText) return;
 
     // Don't destroy DOM while a popup is visible over the subtitles
     const popup = document.getElementById('inkah-popup');
     if (popup) return;
 
-    this.currentText = text;
+    this.currentText = renderKey;
 
     this.subsContainer.innerHTML = '';
     if (!text) return;
 
-    // Pre-cache definitions for the current subtitle line so hover is instant
-    const cacheResult = this.callbacks.precacheSubtitle?.(text);
-    if (this.showTransliteration && cacheResult && typeof (cacheResult as Promise<void>).then === 'function') {
-      (cacheResult as Promise<void>).then(() => {
-        if (this.showTransliteration && this.currentText === text) {
-          this.currentText = '';
-        }
+    // Transliteration from the definitions cached so far
+    const primaryTranslit = this.getTransliterationMap(text);
+    const nativeTranslit = nativeText ? this.getTransliterationMap(nativeText) : null;
+
+    // Pre-cache definitions for both lines so hover is instant — the study
+    // language can be on either one
+    const pendingCaches: Promise<void>[] = [];
+    for (const lineText of [text, nativeText]) {
+      if (!lineText) continue;
+      const cacheResult = this.callbacks.precacheSubtitle?.(lineText);
+      if (cacheResult instanceof Promise) pendingCaches.push(cacheResult);
+    }
+    if (this.showTransliteration && pendingCaches.length > 0) {
+      const annotationsAtRender = annotationKey(primaryTranslit, nativeTranslit);
+      Promise.all(pendingCaches).then(() => {
+        // Re-render when the newly arrived definitions change the ruby
+        // annotations, and only then. An all-cached line still resolves a
+        // promise, so re-rendering on every completion rebuilt both lines
+        // on every frame.
+        if (!this.showTransliteration || this.currentText !== renderKey) return;
+        const annotationsNow = annotationKey(
+          this.getTransliterationMap(text),
+          nativeText ? this.getTransliterationMap(nativeText) : null,
+        );
+        if (annotationsNow !== annotationsAtRender) this.currentText = '';
       });
     }
 
-    // Build transliteration map (position → pinyin) for ruby annotations
-    const translitMap = this.showTransliteration
-      ? this.callbacks.getTransliterationForText?.(text) ?? null
-      : null;
-
     const lang = this.settings.targetLanguage ?? 'zh';
-    const fontSize = this.computeFontSize();
     const wrapper = document.createElement('div');
     wrapper.className = 'inkahsubs-subtitles';
-    wrapper.style.fontSize = `${fontSize}px`;
 
-    // Target language subtitle lines (120% relative — old code pattern)
-    const targetDiv = document.createElement('div');
-    targetDiv.style.fontSize = '120%';
-
-    const lines = text.split('\n');
-    let globalPos = 0;
-    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-      const line = lines[lineIdx];
-      const lineEl = document.createElement('div');
-      lineEl.className = `inkahsubs-subtitles__sub${this.showBackground ? ' inkahsubs-show-subtitles-background' : ''}`;
-
-      const tokens = tokenizeSubtitle(line, lang);
-      for (const token of tokens) {
-        if (/^\s+$/.test(token)) {
-          lineEl.appendChild(document.createTextNode(token));
-          globalPos += token.length;
-          continue;
-        }
-        const span = document.createElement('span');
-        span.className = 'inkahsubs-word';
-
-        const translit = translitMap?.get(globalPos) ?? null;
-        if (translit) {
-          const ruby = document.createElement('ruby');
-          ruby.appendChild(document.createTextNode(token));
-          const rt = document.createElement('rt');
-          rt.className = 'inkahsubs-translit';
-          rt.textContent = translit;
-          ruby.appendChild(rt);
-          span.appendChild(ruby);
-        } else {
-          span.textContent = token;
-        }
-
-        lineEl.appendChild(span);
-        globalPos += token.length;
-      }
-      targetDiv.appendChild(lineEl);
-      if (lineIdx < lines.length - 1) globalPos++; // '\n' separator
+    // Primary lines. Transliteration positions index the joined text, so
+    // each line starts where the previous one ended plus its '\n'.
+    const primaryDiv = document.createElement('div');
+    primaryDiv.style.fontSize = `${this.computeLineFontSize(this.subFontSize)}px`;
+    let lineStart = 0;
+    for (const line of text.split('\n')) {
+      primaryDiv.appendChild(
+        this.renderSubtitleLine(line, lang, primaryTranslit, lineStart),
+      );
+      lineStart += line.length + 1;
     }
-    wrapper.appendChild(targetDiv);
+    wrapper.appendChild(primaryDiv);
 
-    // Native double subtitles (75% relative — old code: center-subs.tsx line 349)
-    if (this.showNativeDoubled && activeCues.length > 0) {
-      const start = activeCues[0].start;
-      const end = activeCues[activeCues.length - 1].end;
-      const nativeMatches = getNativeSubsForTimeRange(this.nativeCues, start, end);
-      if (nativeMatches.length > 0) {
-        const nativeDiv = document.createElement('div');
-        nativeDiv.className = `inkahsubs-native-line inkahsubs-subtitles__sub${this.showBackground ? ' inkahsubs-show-subtitles-background' : ''}`;
-        nativeDiv.style.fontSize = '75%';
-        nativeDiv.textContent = nativeMatches.map((c) => getCleanSubText(c.text)).join(' ');
-        wrapper.appendChild(nativeDiv);
-      }
+    // Double subtitles: hoverable words too, with their own size
+    if (nativeText) {
+      const nativeLine = this.renderSubtitleLine(nativeText, lang, nativeTranslit, 0);
+      nativeLine.classList.add('inkahsubs-native-line');
+      nativeLine.style.fontSize = `${this.computeLineFontSize(this.nativeSubtitleFontSize)}px`;
+      wrapper.appendChild(nativeLine);
     }
 
     this.subsContainer.appendChild(wrapper);
+  }
+
+  /** Position → pinyin map for ruby annotations, or null when off */
+  private getTransliterationMap(text: string): Map<number, string> | null {
+    if (!this.showTransliteration) return null;
+    return this.callbacks.getTransliterationForText?.(text) ?? null;
+  }
+
+  /**
+   * One subtitle line as hoverable word spans. `lineStart` is the line's
+   * offset in the text `translitMap` was built from. Lines holding study-
+   * language text are marked so hovering them auto-pauses.
+   */
+  private renderSubtitleLine(
+    line: string,
+    lang: SupportedLanguages,
+    translitMap: Map<number, string> | null,
+    lineStart: number,
+  ): HTMLElement {
+    const lineEl = document.createElement('div');
+    lineEl.className = 'inkahsubs-subtitles__sub';
+    if (this.showBackground) {
+      lineEl.classList.add('inkahsubs-show-subtitles-background');
+    }
+    if (hasTargetLanguageText(line, lang)) {
+      lineEl.classList.add('inkahsubs-study-line');
+    }
+
+    let position = lineStart;
+    for (const token of tokenizeSubtitle(line, lang)) {
+      if (/^\s+$/.test(token)) {
+        lineEl.appendChild(document.createTextNode(token));
+        position += token.length;
+        continue;
+      }
+      const span = document.createElement('span');
+      span.className = 'inkahsubs-word';
+
+      const translit = translitMap?.get(position) ?? null;
+      if (translit) {
+        const ruby = document.createElement('ruby');
+        ruby.appendChild(document.createTextNode(token));
+        const rt = document.createElement('rt');
+        rt.className = 'inkahsubs-translit';
+        rt.textContent = translit;
+        ruby.appendChild(rt);
+        span.appendChild(ruby);
+      } else {
+        span.textContent = token;
+      }
+
+      lineEl.appendChild(span);
+      position += token.length;
+    }
+    return lineEl;
   }
 
 
@@ -585,6 +696,15 @@ export class VideoController {
 
   private settingsTransitionTimer: ReturnType<typeof setTimeout> | null = null;
   private playerObserver: MutationObserver | null = null;
+  /** Set by stop(); async work that finishes afterwards must not mount anything */
+  private stopped = false;
+  // Memo for getLineTexts
+  private lastActiveCues: SubtitleCue[] = [];
+  private lastNativeTrack: SubtitleCue[] | null = null;
+  private lastShowNativeDoubled = false;
+  private lastLineTexts = { text: '', nativeText: '' };
+  /** Waits for the player to appear when it isn't in the DOM yet */
+  private bodyObserver: MutationObserver | null = null;
 
   /** Idempotent mount — safe to call repeatedly from MutationObserver */
   private mountSettings() {
@@ -747,17 +867,20 @@ export class VideoController {
     content.appendChild(this.makeSettingsToggle('Show double subtitles', this.showNativeDoubled, (v) => {
       this.showNativeDoubled = v;
       this.currentText = ''; // force re-render
+      this.savePreference({ showNativeDoubled: v });
     }));
 
     // Show transliteration
     content.appendChild(this.makeSettingsToggle('Show transliteration', this.showTransliteration, (v) => {
       this.showTransliteration = v;
       this.currentText = '';
+      this.savePreference({ showTransliteration: v });
     }));
 
     // Auto-pause
     content.appendChild(this.makeSettingsToggle('Auto pause when hovering subtitles', this.autoPause, (v) => {
       this.autoPause = v;
+      this.savePreference({ autoPause: v });
     }));
 
     // Show progress bar
@@ -766,6 +889,7 @@ export class VideoController {
       if (this.progressBar) {
         this.progressBar.style.display = v ? '' : 'none';
       }
+      this.savePreference({ showProgressBar: v });
     }));
 
     // Right panel
@@ -777,6 +901,7 @@ export class VideoController {
         const container = this.findPlayerContainer();
         if (container) this.mountRightPanel(container);
         this.renderRightPanel();
+        this.savePreference({ showRightPanel: v });
       }),
     );
 
@@ -791,38 +916,33 @@ export class VideoController {
       this.makeSettingsToggle('Subtitles background', this.showBackground, (v) => {
         this.showBackground = v;
         this.currentText = '';
+        this.savePreference({ showBackground: v });
       }),
     );
 
-    // Font size
-    const fontRow = document.createElement('div');
-    fontRow.className = 'inkahsubs-settings__learning-service inkahsubs-settings__item';
-    fontRow.innerHTML = `
-      <div class="inkahsubs-settings__item__left-side"><span>Subtitles size</span></div>
-      <div class="inkahsubs-settings__item__right-side">
-        <div class="inkahsubs-settings__font-size">
-          <div class="inkahsubs-settings__button -transparent -minus" id="inkah-font-minus"></div>
-          <div class="inkahsubs-settings__font-size__text" id="inkah-font-value">${this.subFontSize}%</div>
-          <div class="inkahsubs-settings__button -transparent -plus" id="inkah-font-plus"></div>
-        </div>
-      </div>`;
-    content.appendChild(fontRow);
-
-    // Wire up font buttons after DOM insertion
-    setTimeout(() => {
-      document.getElementById('inkah-font-minus')?.addEventListener('click', () => {
-        this.subFontSize = Math.max(60, this.subFontSize - 5);
-        const el = document.getElementById('inkah-font-value');
-        if (el) el.textContent = `${this.subFontSize}%`;
-        this.currentText = ''; // force re-render with new size
-      });
-      document.getElementById('inkah-font-plus')?.addEventListener('click', () => {
-        this.subFontSize = Math.min(200, this.subFontSize + 5);
-        const el = document.getElementById('inkah-font-value');
-        if (el) el.textContent = `${this.subFontSize}%`;
-        this.currentText = ''; // force re-render with new size
-      });
-    }, 0);
+    // Font sizes — one per line, on the same percentage scale
+    content.appendChild(
+      this.makeSizeStepper(
+        'Subtitles size',
+        { min: 60, max: 200 },
+        () => this.subFontSize,
+        (percent) => {
+          this.subFontSize = percent;
+          this.savePreference({ subFontSize: percent });
+        },
+      ),
+    );
+    content.appendChild(
+      this.makeSizeStepper(
+        'Double subtitles size',
+        { min: 40, max: 200 },
+        () => this.nativeSubtitleFontSize,
+        (percent) => {
+          this.nativeSubtitleFontSize = percent;
+          this.savePreference({ nativeSubtitleFontSize: percent });
+        },
+      ),
+    );
 
     // Double subtitles language selector (old code: language.tsx)
     const langRow = document.createElement('div');
@@ -860,6 +980,7 @@ export class VideoController {
 
       select.addEventListener('change', async () => {
         this.nativeLanguage = select.value;
+        this.savePreference({ nativeLanguage: this.nativeLanguage });
         try {
           this.nativeCues = await this.service.getSubs(this.nativeLanguage);
           this.currentText = ''; // force re-render
@@ -873,6 +994,63 @@ export class VideoController {
     settingsContainer.appendChild(logoContainer);
     settingsContainer.appendChild(dropdown);
     container.appendChild(settingsContainer);
+  }
+
+  /** A "label  − N% +" row in the old extension's font-size row structure */
+  private makeSizeStepper(
+    label: string,
+    bounds: { min: number; max: number },
+    getPercent: () => number,
+    setPercent: (percent: number) => void,
+  ): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'inkahsubs-settings__learning-service inkahsubs-settings__item';
+    row.innerHTML = `
+      <div class="inkahsubs-settings__item__left-side"><span></span></div>
+      <div class="inkahsubs-settings__item__right-side">
+        <div class="inkahsubs-settings__font-size">
+          <div class="inkahsubs-settings__button -transparent -minus" role="button" aria-label="Smaller"></div>
+          <div class="inkahsubs-settings__font-size__text"></div>
+          <div class="inkahsubs-settings__button -transparent -plus" role="button" aria-label="Larger"></div>
+        </div>
+      </div>`;
+    (row.querySelector('.inkahsubs-settings__item__left-side span') as HTMLElement).textContent = label;
+    const valueEl = row.querySelector('.inkahsubs-settings__font-size__text') as HTMLElement;
+    valueEl.textContent = `${getPercent()}%`;
+
+    const step = (delta: number) => {
+      const next = Math.min(bounds.max, Math.max(bounds.min, getPercent() + delta));
+      setPercent(next);
+      valueEl.textContent = `${next}%`;
+      this.currentText = ''; // force re-render with the new size
+    };
+    row.querySelector('.-minus')!.addEventListener('click', () => step(-5));
+    row.querySelector('.-plus')!.addEventListener('click', () => step(5));
+    return row;
+  }
+
+  private async loadPreferences() {
+    const stored = await loadOverlayPreferences();
+    this.subFontSize = stored.subFontSize ?? this.subFontSize;
+    this.nativeSubtitleFontSize =
+      stored.nativeSubtitleFontSize ?? this.nativeSubtitleFontSize;
+    this.showNativeDoubled = stored.showNativeDoubled ?? this.showNativeDoubled;
+    this.nativeLanguage = stored.nativeLanguage ?? this.nativeLanguage;
+    this.showBackground = stored.showBackground ?? this.showBackground;
+    this.showTransliteration =
+      stored.showTransliteration ?? this.showTransliteration;
+    this.autoPause = stored.autoPause ?? this.autoPause;
+    this.showProgressBar = stored.showProgressBar ?? this.showProgressBar;
+    this.showRightPanel = stored.showRightPanel ?? this.showRightPanel;
+  }
+
+  /**
+   * Store only the setting the user just changed. Saving this instance's
+   * whole snapshot let a tab opened earlier overwrite settings changed in
+   * another tab since.
+   */
+  private savePreference(patch: Partial<OverlayPreferences>) {
+    void saveOverlayPreference(patch);
   }
 
   /** Create a settings toggle row matching old extension's DOM structure */
@@ -926,17 +1104,23 @@ export class VideoController {
 
     if (!playerEl) {
       // Player not in DOM yet — observe body for it
+      if (this.bodyObserver) return;
       const bodyObserver = new MutationObserver(() => {
         const el = isNetflix()
           ? document.querySelector('.watch-video')
           : document.getElementById('movie_player');
         if (el) {
           bodyObserver.disconnect();
+          this.bodyObserver = null;
           this.setupPlayerObserver();
         }
       });
+      this.bodyObserver = bodyObserver;
       bodyObserver.observe(document.body, { childList: true, subtree: true });
-      setTimeout(() => bodyObserver.disconnect(), 60000);
+      setTimeout(() => {
+        bodyObserver.disconnect();
+        if (this.bodyObserver === bodyObserver) this.bodyObserver = null;
+      }, 60000);
       return;
     }
 
